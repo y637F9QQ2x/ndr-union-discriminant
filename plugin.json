@@ -1,0 +1,30 @@
+{
+  "pluginmetadataversion": 2,
+  "name": "NDR Union Discriminant Auditor",
+  "type": [
+    "helper"
+  ],
+  "api": [
+    "python3"
+  ],
+  "description": "Audit NDR union discriminant safety in PE images",
+  "longdescription": "Finds every NDR (MIDL) union in a Windows PE's type format strings and reports a union arm and discriminant integrity verdict, a static precondition detector for the RPC/COM union type-confusion bug class.\n\n## Features\n\n- Decodes each FC_ENCAPSULATED_UNION and FC_NON_ENCAPSULATED_UNION: switch type, every arm (case value and arm type) and the trailing default arm.\n- Flags the union type-confusion preconditions: a missing default arm, arms that mix pointer and scalar descriptors under one discriminant, and a client-settable switch_is discriminant (a non-constant correlation descriptor).\n- Ranks findings by a severity verdict and writes them as comments or JSON. Works offline over a PE's bytes; the core needs no Binary Ninja analysis.\n\n## Usage\n\nCommands are under Plugins > NDR Union Discriminant Auditor; settings are under Settings > NDR Union Discriminant Auditor.\n\n- Audit NDR Unions: scan and report without changing the view.\n- Comment Flagged Unions: place a comment on each flagged union.\n- Export Findings...: write the findings as JSON.\n- Remove [ndr-union-discriminant] Comments: remove the comment lines this plugin added.\n",
+  "license": {
+    "name": "MIT",
+    "text": "MIT License\n\nCopyright (c) 2026 Kazuma Matsumoto\n\nPermission is hereby granted, free of charge, to any person obtaining a copy\nof this software and associated documentation files (the \"Software\"), to deal\nin the Software without restriction, including without limitation the rights\nto use, copy, modify, merge, publish, distribute, sublicense, and/or sell\ncopies of the Software, and to permit persons to whom the Software is\nfurnished to do so, subject to the following conditions:\n\nThe above copyright notice and this permission notice shall be included in all\ncopies or substantial portions of the Software.\n\nTHE SOFTWARE IS PROVIDED \"AS IS\", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR\nIMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,\nFITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE\nAUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER\nLIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,\nOUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE\nSOFTWARE.\n"
+  },
+  "platforms": [
+    "Darwin",
+    "Linux",
+    "Windows"
+  ],
+  "installinstructions": {
+    "Darwin": "Install via the Extension Manager (Plugins > Manage Extensions).",
+    "Linux": "Install via the Extension Manager (Plugins > Manage Extensions).",
+    "Windows": "Install via the Extension Manager (Plugins > Manage Extensions)."
+  },
+  "dependencies": {},
+  "version": "1.0.0",
+  "author": "Kazuma Matsumoto",
+  "minimumbinaryninjaversion": 10601
+}
