@@ -5,12 +5,13 @@ from __future__ import annotations
 from types import MappingProxyType
 from typing import Any, Dict, List
 
+from .fmt_interp import MAX_ARMS, fc_name
 from .unions import Audit, UnionFinding
 
 __all__ = [
     "COMMENT_PREFIX", "METADATA_FORMAT", "METADATA_VERSION", "MAX_SHOWN", "export_json", "markdown_report",
-    "md_escape", "merge_comment", "metadata_summary", "plain", "plaintext_report", "strip_comment", "union_comment",
-    "verdict_label",
+    "md_escape", "merge_comment", "metadata_summary", "metadata_truncation_warning", "plain", "plaintext_report",
+    "strip_comment", "switch_source", "union_comment", "verdict_label",
 ]
 
 COMMENT_PREFIX = "[ndr-union-discriminant]"
@@ -113,6 +114,44 @@ def _case_values(finding: UnionFinding, limit: int = 8) -> str:
     return shown or "-"
 
 
+def switch_source(finding: UnionFinding) -> str:
+    """Where the union's discriminant comes from, in words (from the decoded correlation descriptor)."""
+    if finding.kind == "encapsulated" or finding.correlation is None:
+        increment = f", arm at +{finding.increment}" if finding.increment is not None else ""
+        return f"inline discriminant in the union{increment}"
+    corr = finding.correlation
+    if corr.is_constant:
+        return f"constant {corr.constant if corr.constant is not None else 0:#x}"
+    if corr.is_callback:
+        source = f"expression callback {corr.offset}"
+    elif corr.flag == 0x20:
+        source = f"top-level parameter at stack offset {corr.offset:#x}"
+    elif corr.flag == 0x80:
+        source = f"top-level multidimensional parameter at stack offset {corr.offset:#x}"
+    elif corr.flag == 0x10:
+        source = f"field at offset {corr.offset} from the pointer"
+    else:
+        source = f"field at offset {corr.offset} from the enclosing structure"
+    source += f", value {fc_name(corr.value_fc)}"
+    if not corr.is_callback and corr.operator:
+        source += f", operator {corr.operator_name}"
+    if corr.range_min is not None and corr.range_max is not None:
+        source += f", range {corr.range_min} to {corr.range_max}"
+    return source + f"; {corr.size}-byte descriptor"
+
+
+def _metadata_note(audit: Audit) -> List[str]:
+    if len(audit.findings) > MAX_METADATA_FINDINGS:
+        return [metadata_truncation_warning(len(audit.findings))]
+    return []
+
+
+def metadata_truncation_warning(findings: int) -> str:
+    """The warning for a stored view summary that keeps only the first :data:`MAX_METADATA_FINDINGS` entries."""
+    return (f"the summary stored in the view metadata lists only the first {MAX_METADATA_FINDINGS} of {findings} "
+            f"findings; the report and the JSON export list them all")
+
+
 def markdown_report(audit: Audit, title: str, name: str) -> str:
     lines = [f"# {md_escape(title)}", "", md_escape(_summary_line(audit, name)), ""]
     if audit.findings:
@@ -129,6 +168,11 @@ def markdown_report(audit: Audit, title: str, name: str) -> str:
         for finding in audit.findings:
             lines.append(f"- {finding.address:#x} ({md_escape(finding.verdict)}): {md_escape(_case_values(finding))}")
         lines.append("")
+        lines += ["## Switch sources", ""]
+        for finding in audit.findings:
+            lines.append(f"- {finding.address:#x}: {md_escape(switch_source(finding))}; "
+                         f"memory size {finding.memory_size}")
+        lines.append("")
     counts = audit.verdict_counts()
     if counts:
         lines += ["## Findings by verdict", "", "| Verdict | Count |", "|---|---|"]
@@ -138,9 +182,12 @@ def markdown_report(audit: Audit, title: str, name: str) -> str:
     lines += ["## Scan", "",
               f"- Bytes scanned: {audit.scanned_bytes}",
               f"- Candidate positions examined: {audit.candidates_examined}",
-              f"- Unions decoded: {audit.unions_decoded}", ""]
-    if audit.warnings:
-        lines += ["## Warnings", ""] + [f"- {md_escape(w)}" for w in audit.warnings] + [""]
+              f"- Unions decoded: {audit.unions_decoded}",
+              f"- Correlation descriptor form: {audit.correlation_size} bytes"
+              f" ({audit.off_form_unions} unions decoded only with another form, medium confidence)", ""]
+    warnings = list(audit.warnings) + _metadata_note(audit)
+    if warnings:
+        lines += ["## Warnings", ""] + [f"- {md_escape(w)}" for w in warnings] + [""]
     return "\n".join(lines)
 
 
@@ -152,8 +199,12 @@ def plaintext_report(audit: Audit, title: str, name: str) -> str:
                      f"{finding.verdict}  flags: {', '.join(finding.flags) or 'none'}  ({finding.confidence})")
     lines += ["", f"Bytes scanned: {audit.scanned_bytes}; candidates: {audit.candidates_examined}; "
               f"unions decoded: {audit.unions_decoded}."]
-    if audit.warnings:
-        lines += ["", "Warnings:"] + [f"  {_plain(w)}" for w in audit.warnings]
+    if audit.findings:
+        lines += ["", "Switch sources:"] + [f"  {finding.address:#x}: {_plain(switch_source(finding))}; "
+                                            f"memory size {finding.memory_size}" for finding in audit.findings]
+    warnings = list(audit.warnings) + _metadata_note(audit)
+    if warnings:
+        lines += ["", "Warnings:"] + [f"  {_plain(w)}" for w in warnings]
     return "\n".join(lines) + "\n"
 
 
@@ -191,6 +242,13 @@ def _finding_json(finding: UnionFinding, include_arms: bool = True) -> Dict[str,
                                 "client_settable": corr.client_settable}
         if corr.constant is not None:
             entry["correlation"]["constant"] = corr.constant
+        entry["correlation"]["size"] = corr.size
+        if corr.range_flags is not None:
+            entry["correlation"]["range_flags"] = corr.range_flags
+        if corr.range_min is not None and corr.range_max is not None:
+            entry["correlation"]["range_min"] = corr.range_min
+            entry["correlation"]["range_max"] = corr.range_max
+    entry["switch_source"] = switch_source(finding)
     return entry
 
 
@@ -223,6 +281,11 @@ def export_json(audit: Audit, name: str = "") -> Dict[str, Any]:
         "candidates_capped": audit.candidates_capped,
         "coverage_capped": audit.coverage_capped,
         "arms_capped": arms_capped,
+        "arms_capped_unions": audit.arms_capped_unions,
+        "max_union_arms": MAX_ARMS,
+        "max_json_arms": MAX_JSON_ARMS,
+        "correlation_size": audit.correlation_size,
+        "off_form_unions": audit.off_form_unions,
         "findings": findings,
         "warnings": warnings,
     }

@@ -23,7 +23,8 @@ import binaryninja as bn
 
 from . import bn_adapter as adapter
 from .core.errors import AnalysisCancelled
-from .core.report import (export_json, markdown_report, metadata_summary, plaintext_report, union_comment)
+from .core.report import (export_json, markdown_report, metadata_summary, metadata_truncation_warning,
+                          plaintext_report, union_comment)
 from .core.unions import Audit, AuditOptions, scan_space
 
 __all__ = ["MENU", "SETTINGS_GROUP", "AuditTask", "CommentTask", "ExportTask", "Options", "RemoveCommentsTask",
@@ -287,7 +288,8 @@ class _Task(bn.BackgroundTaskThread):
             watcher = _watch(self.bv)  # before the read, so a write during the scan keeps it out of the cache
             generation = watcher.generation if watcher is not None else 0
             coverage: List[str] = []
-            space = adapter.address_space_from_view(self.bv, warnings=coverage)
+            space = adapter.address_space_from_view(self.bv, warnings=coverage, progress=self._progress,
+                                                    cancelled=self._cancelled)
             audit = scan_space(space, self.options.audit_options(), section_name=adapter.section_namer(self.bv),
                                progress=self._progress, should_cancel=self._cancelled)
             if coverage:  # a segment was skipped or read short: the scan is partial
@@ -297,7 +299,10 @@ class _Task(bn.BackgroundTaskThread):
         for warning in audit.warnings:
             adapter.log("warn", warning)
         self.audit = audit
-        adapter.store_summary(self.bv, metadata_summary(audit))
+        summary = metadata_summary(audit)
+        if summary.get("entries_truncated"):
+            adapter.log("warn", metadata_truncation_warning(len(audit.findings)))
+        adapter.store_summary(self.bv, summary)
         return audit
 
     def _report(self, audit: Audit) -> None:

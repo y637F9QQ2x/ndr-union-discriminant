@@ -74,6 +74,11 @@ Notes:
   decodes cleanly (a valid switch type, a well-formed correlation descriptor and
   arms that each resolve to a known descriptor opcode), which rejects almost all
   unrelated bytes, but a hand-crafted byte run could still imitate one.
+- The report lists, for each finding, where the discriminant comes from (a
+  top-level parameter at a stack offset, a structure field, a constant, an
+  expression callback, or the inline discriminant of an encapsulated union) and
+  the union's memory size; the JSON export carries the same text as
+  `switch_source`.
 
 Settings:
 
@@ -110,9 +115,17 @@ print(json.dumps(export_json(audit, "rpcss.dll"), indent=2))
 ## Limitations
 
 - The auditor reads NDR20 (`-Oicf`) format strings, the common MIDL output. It
-  reads the robust 6-byte correlation form as well as the 4-byte one, but it
-  does not decode NDR64 union tables, which Microsoft does not document as
-  format-string tables.
+  reads the 4-byte correlation form, the robust 6-byte form and the 16-byte
+  range-on-conformance form, but it does not decode NDR64 union tables, which
+  Microsoft does not document as format-string tables.
+- One image uses one correlation form. Because the stub descriptor is not read
+  (see below), the form is chosen per image as the one most union candidates
+  decode with; a union that decodes only with another form is still reported,
+  with `medium` confidence, and the report's Scan section counts such unions.
+- An encapsulated union is reported only when its memory increment (the arm
+  offset after the discriminant) is 1, 2, 4 or 8 and at least the discriminant
+  size, the values MIDL emits; other byte runs that start with the opcode are
+  not unions.
 - It reports a precondition, not a confirmed bug: whether a flagged union is
   actually reachable with an attacker-chosen discriminant depends on the
   server's registration, security callback and access checks, which are outside

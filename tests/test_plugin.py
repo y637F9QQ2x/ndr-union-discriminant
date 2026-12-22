@@ -274,3 +274,36 @@ def test_skipped_segment_marks_the_audit_partial(monkeypatch):
     task = plugin.audit_unions(view)
     assert task.audit.coverage_capped and any("not scanned" in w for w in task.audit.warnings)
     assert "not scanned" in bn.REPORTS[-1][2]
+
+
+def test_metadata_truncation_is_logged_at_warn(monkeypatch):
+    from ndr_union_discriminant.core import report as report_mod
+    monkeypatch.setattr(report_mod, "MAX_METADATA_FINDINGS", 0)
+    view = view_with_unions()
+    task = plugin.audit_unions(view)
+    assert task.completed and task.audit.findings
+    assert view.query_metadata(plugin.adapter.METADATA_KEY)["entries_truncated"] is True
+    assert any(level == "warn" and "view metadata lists only the first 0" in text for level, text, _g in bn.LOG)
+    _v, _title, markdown, plaintext = bn.REPORTS[-1]
+    assert "view metadata lists only the first 0" in markdown and "view metadata lists only" in plaintext
+
+
+def test_view_read_is_chunked_and_cancellable(monkeypatch):
+    monkeypatch.setattr(plugin.adapter, "READ_CHUNK", 4)
+    view = view_with_unions()
+    reads = []
+    original = type(view).read
+
+    def counting(self, addr, length):
+        reads.append(length)
+        return original(self, addr, length)
+
+    monkeypatch.setattr(type(view), "read", counting)
+    task = plugin.audit_unions(view)
+    assert task.completed and task.audit.findings and len(reads) > 1 and max(reads) <= 4
+
+    view = view_with_unions()
+    task = plugin.AuditTask(view)
+    task.cancel()
+    task.run()
+    assert not task.completed and any(level == "warn" and text == "cancelled" for level, text, _g in bn.LOG)

@@ -8,9 +8,10 @@ the small, strictly bounded readers the auditor needs:
 * :func:`classify_arm` turns a 2-byte union arm descriptor into a scalar,
   pointer, aggregate or empty classification, following the single offset it
   may carry (once, never recursively) to read the opcode of the arm's type.
-* :func:`read_correlation` reads the 4-byte (or robust 6-byte) correlation
-  descriptor a non-encapsulated union uses to find its ``switch_is``
-  discriminant, and says whether that discriminant is client-settable.
+* :func:`read_correlation` reads the 4-byte (or robust 6-byte, or
+  range-on-conformance 16-byte) correlation descriptor a non-encapsulated
+  union uses to find its ``switch_is`` discriminant, and says whether that
+  discriminant is client-settable.
 * :func:`decode_arm_block` walks the ``union_arm_selector`` (memory size, arm
   count, each ``(case value, arm type)``, then the trailing default arm).
 
@@ -32,9 +33,10 @@ from .errors import LimitError, ParseError
 from .pe import AddressSpace
 
 __all__ = [
-    "FC_DEFAULT_NONE", "FC_ENCAPSULATED_UNION", "FC_NON_ENCAPSULATED_UNION", "MAGIC_SIMPLE", "MAX_ARMS",
-    "Arm", "ArmBlock", "Correlation", "arm_category", "classify_arm", "correlation_type_name",
-    "decode_arm_block", "fc_name", "is_pointer_fc", "is_scalar_fc", "is_valid_switch_fc", "read_correlation",
+    "CORRELATION_SIZES", "FC_DEFAULT_NONE", "FC_ENCAPSULATED_UNION", "FC_NON_ENCAPSULATED_UNION", "MAGIC_SIMPLE",
+    "MAX_ARMS", "Arm", "ArmBlock", "Correlation", "arm_category", "classify_arm", "correlation_type_name",
+    "decode_arm_block", "fc_name", "is_pointer_fc", "is_scalar_fc", "is_valid_encapsulated_increment",
+    "is_valid_switch_fc", "read_correlation", "switch_size",
 ]
 
 # --------------------------------------------------------------------------- FC opcode table (MIDL ABI)
@@ -97,6 +99,18 @@ _CORRELATION_CONSTANT = 0x40
 _CORRELATION_OPS = frozenset({0x00, 0x54, 0x55, 0x56, 0x57, 0x58, 0x59})
 #: The operator that computes the discriminant through a user callback.
 _CORRELATION_CALLBACK = 0x59
+#: The correlation descriptor forms: the NDR20 default (4 bytes), the robust form (6 bytes: two flag bytes
+#: appended) and the range-on-conformance form (16 bytes: the robust form plus 10 bytes of range data).
+#: One image uses one form; the scan picks it per image (see :func:`~.unions.scan_space`).
+CORRELATION_SIZES = (4, 6, 16)
+
+#: Bytes the discriminant occupies on the wire for each valid switch type.
+_SWITCH_SIZES = MappingProxyType({
+    0x01: 1, 0x02: 1, 0x03: 1, 0x04: 1, 0x05: 2, 0x06: 2, 0x07: 2, 0x08: 4, 0x09: 4, 0x0D: 2, 0x0E: 4,
+})
+#: Memory increments an encapsulated union may declare: the arm offset after the discriminant, which MIDL
+#: aligns to the union's alignment (1, 2, 4 or 8 bytes).
+_ENCAPSULATED_INCREMENTS = frozenset({1, 2, 4, 8})
 
 
 def fc_name(opcode: int) -> str:
@@ -114,6 +128,21 @@ def is_scalar_fc(opcode: int) -> bool:
 
 def is_valid_switch_fc(opcode: int) -> bool:
     return (opcode & 0xFF) in _SWITCH_FCS
+
+
+def switch_size(opcode: int) -> Optional[int]:
+    """Bytes the discriminant of switch type ``opcode`` occupies, or ``None`` for an invalid switch type."""
+    return _SWITCH_SIZES.get(opcode & 0xFF)
+
+
+def is_valid_encapsulated_increment(increment: int, switch_fc: int) -> bool:
+    """Whether an encapsulated union's memory increment is one MIDL can emit for ``switch_fc``.
+
+    The increment is the offset of the arm after the discriminant: an alignment
+    of 1, 2, 4 or 8 bytes and never less than the discriminant itself.
+    """
+    size = switch_size(switch_fc)
+    return size is not None and increment in _ENCAPSULATED_INCREMENTS and increment >= size
 
 
 def correlation_type_name(flag: int) -> str:
@@ -193,9 +222,12 @@ class Correlation:
     flag: int                # the correlation-type flag (high nibble of byte 0)
     operator: int            # the correlation operator byte (the constant's high byte for a constant)
     offset: int              # signed offset to the describing field (the constant's low 16 bits for a constant)
-    robust: bool             # whether the 6-byte robust form was read
-    size: int                # bytes consumed (4 or 6)
+    robust: bool             # whether the robust form (6 or 16 bytes) was read
+    size: int                # bytes consumed (4, 6 or 16)
     constant: Optional[int] = None  # the 24-bit discriminant constant, for FC_CONSTANT_CONFORMANCE only
+    range_flags: Optional[int] = None  # 16-byte form only: the range-on-conformance flag byte (0: no range applied)
+    range_min: Optional[int] = None    # 16-byte form with a range: the raw 32-bit minimum
+    range_max: Optional[int] = None    # 16-byte form with a range: the raw 32-bit maximum
 
     @property
     def type_name(self) -> str:
@@ -220,16 +252,26 @@ class Correlation:
         return not self.is_constant
 
 
-def read_correlation(space: AddressSpace, position: int, robust: bool = False) -> Correlation:
-    """Read a 4-byte (or robust 6-byte) correlation descriptor at ``position``.
+def read_correlation(space: AddressSpace, position: int, robust: bool = False,
+                     size: Optional[int] = None) -> Correlation:
+    """Read a 4-byte, robust 6-byte or range-on-conformance 16-byte correlation descriptor at ``position``.
 
-    Raises :class:`ParseError` when the bytes are unmapped, or when the
+    ``size`` selects the form (one of :data:`CORRELATION_SIZES`); when it is
+    omitted, ``robust`` picks 6 bytes and otherwise 4.  The 16-byte form is the
+    robust 6-byte descriptor followed by 10 bytes of range data (a flag byte, a
+    second byte, then a 32-bit minimum and a 32-bit maximum); the range is
+    reported only when its flag byte is non-zero.  Raises :class:`ParseError`
+    when the bytes are unmapped, or when the
     correlation-type flag or operator is not a documented value (which also lets
     a scan reject a byte run that is not really a correlation descriptor).  For
     ``FC_CONSTANT_CONFORMANCE`` the three bytes after the first hold a 24-bit
     constant (high byte first, then the low 16 bits), not an operator and an
     offset, so no operator check applies and the value is returned as ``constant``.
     """
+    if size is None:
+        size = 6 if robust else 4
+    if size not in CORRELATION_SIZES:
+        raise ValueError(f"unsupported correlation descriptor size {size!r}")
     first = space.u8(position)
     flag = first & 0xF0
     value_fc = first & 0x0F
@@ -242,8 +284,17 @@ def read_correlation(space: AddressSpace, position: int, robust: bool = False) -
         constant = (operator << 16) | space.u16(position + 2)
     elif operator not in _CORRELATION_OPS:
         raise ParseError(f"invalid correlation operator {operator:#04x}", position + 1)
-    size = 6 if robust else 4
-    return Correlation(value_fc, flag, operator, offset, robust, size, constant)
+    range_flags: Optional[int] = None
+    range_min: Optional[int] = None
+    range_max: Optional[int] = None
+    if size >= 6 and not space.contains(position, size):
+        raise ParseError(f"truncated {size}-byte correlation descriptor", position)
+    if size == 16:
+        range_flags = space.u8(position + 6)
+        if range_flags:
+            range_min = space.u32(position + 8)
+            range_max = space.u32(position + 12)
+    return Correlation(value_fc, flag, operator, offset, size > 4, size, constant, range_flags, range_min, range_max)
 
 
 # --------------------------------------------------------------------------- the union_arm_selector

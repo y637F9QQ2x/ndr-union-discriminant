@@ -110,7 +110,15 @@ class FormatString:
 
     def non_encapsulated_union(self, switch_fc: int, arms: Sequence[Tuple[str, int]],
                                default: Tuple[str, int] = empty(), *, constant_switch: bool = False,
-                               corr_offset: int = -8, corr_op: int = 0x00, memory_size: int = 8) -> int:
+                               corr_offset: int = -8, corr_op: int = 0x00, memory_size: int = 8,
+                               corr_size: int = 4, corr_flags: int = 0x0001,
+                               corr_range: Optional[Tuple[int, int]] = None) -> int:
+        """A non-encapsulated union whose correlation descriptor has ``corr_size`` bytes (4, 6 or 16).
+
+        The 6-byte form appends the 2 robust flag bytes ``corr_flags``; the
+        16-byte form appends 10 more range bytes (a flag byte, a zero byte, then
+        the 32-bit minimum and maximum of ``corr_range``, or all zero for none).
+        """
         start = len(self.buf)
         body = bytearray()
         body.append(FC_NON_ENCAPSULATED_UNION)
@@ -119,6 +127,15 @@ class FormatString:
         body.append(flag | (switch_fc & 0x0F))      # correlation byte 0: type flag | value fc
         body.append(corr_op & 0xFF)                  # operator (FC_ZERO, or FC_CALLBACK 0x59)
         body += struct.pack("<h", corr_offset)       # signed offset to the describing field
+        if corr_size >= 6:
+            body += struct.pack("<H", corr_flags)    # robust correlation flags
+        if corr_size == 16:
+            if corr_range is None:
+                body += b"\x00" * 10
+            else:
+                body += bytes([0x01, 0x00]) + struct.pack("<II", corr_range[0], corr_range[1])
+        elif corr_size not in (4, 6):
+            raise ValueError(f"unsupported correlation size {corr_size}")
         body += struct.pack("<h", 2)                 # arms_offset: the arm block starts right after this field
         self._arm_block(body, start, list(arms), default, memory_size)
         self.buf += body

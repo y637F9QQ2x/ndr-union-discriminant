@@ -22,6 +22,8 @@ LOGGER_NAME = "NDR Union Discriminant Auditor"
 METADATA_KEY = "ndr_union_discriminant.state"
 #: Hard cap on the bytes read from a view into the address space.
 MAX_IMAGE_BYTES = 1 << 31
+#: Bytes read from the view per ``bv.read`` call, so a large segment is read with progress and cancel polls.
+READ_CHUNK = 16 << 20
 #: Addresses whose comments are written between two cancellation polls.
 _FLUSH_POLL = 1024
 
@@ -66,15 +68,41 @@ def show_report(bv, title: str, markdown: str, plaintext: str) -> None:
 # --------------------------------------------------------------------------- view -> core inputs
 
 
+def _read_segment(bv, start: int, backed: int, done: int, grand_total: int, progress: Progress,
+                  cancelled: Cancelled) -> bytes:
+    """Read ``backed`` bytes at ``start`` in :data:`READ_CHUNK` pieces, polling ``cancelled`` between pieces.
+
+    Stops at the first short piece (the rest of the segment is unreadable).
+    Raises :class:`AnalysisCancelled` when ``cancelled`` returns true.
+    """
+    parts: List[bytes] = []
+    got = 0
+    while got < backed:
+        if cancelled is not None and cancelled():
+            raise AnalysisCancelled("cancelled while reading the view")
+        if progress is not None:
+            progress(f"Reading the view ({(done + got) >> 20}/{grand_total >> 20} MiB)")
+        want = min(READ_CHUNK, backed - got)
+        piece = bytes(bv.read(start + got, want) or b"")[:want]
+        parts.append(piece)
+        got += len(piece)
+        if len(piece) < want:
+            break
+    return b"".join(parts)
+
+
 def address_space_from_view(bv, max_bytes: int = MAX_IMAGE_BYTES,
-                            warnings: Optional[List[str]] = None) -> AddressSpace:
+                            warnings: Optional[List[str]] = None, *, progress: Progress = None,
+                            cancelled: Cancelled = None) -> AddressSpace:
     """Every readable segment of ``bv`` (the whole view when it has none) as an :class:`AddressSpace`.
 
     Only the file-backed part of a segment is read; a view that reserves far
     more than it backs does not make the scan allocate the gap.  A segment
     skipped by the ``max_bytes`` cap, or read short, is logged at warn level and,
     when ``warnings`` is given, described there too, so the report and export
-    can say the scan was partial.
+    can say the scan was partial.  Segments are read in :data:`READ_CHUNK`
+    pieces with a ``progress`` update and a ``cancelled`` poll between pieces,
+    so a multi-gigabyte view stays cancellable (:class:`AnalysisCancelled`).
     """
     regions: List[Region] = []
     total = 0
@@ -83,6 +111,8 @@ def address_space_from_view(bv, max_bytes: int = MAX_IMAGE_BYTES,
              for s in (getattr(bv, "segments", None) or [])]
     if not spans:
         spans = [(bv.start, bv.end, bv.end - bv.start, True, True, False)]
+    grand_total = min(max_bytes, sum(max(0, min(end - start, int(data_length)))
+                                     for start, end, data_length, readable, _w, _x in spans if readable))
     for start, end, data_length, readable, writable, executable in spans:
         length = end - start
         if length <= 0 or not readable:
@@ -95,7 +125,7 @@ def address_space_from_view(bv, max_bytes: int = MAX_IMAGE_BYTES,
             if warnings is not None:
                 warnings.append(message)
             continue
-        data = bytes(bv.read(start, backed) or b"") if backed else b""
+        data = _read_segment(bv, start, backed, total, grand_total, progress, cancelled) if backed else b""
         if len(data) < backed:
             message = (f"only {len(data)} of {backed} bytes of the segment at {start:#x} could be read; "
                        f"the rest is not scanned")

@@ -24,10 +24,11 @@ and reports honest "at least N" counts when a cap is reached.  It raises only
 
 from __future__ import annotations
 
+import dataclasses
 import heapq
 from dataclasses import dataclass, field
 from types import MappingProxyType
-from typing import Callable, Dict, List, Optional, Tuple
+from typing import Callable, Dict, List, Optional, Sequence, Tuple
 
 from . import fmt_interp as fi
 from .errors import LimitError, ParseError, cancel_poll
@@ -130,6 +131,8 @@ class Audit:
     coverage_capped: bool = False
     arms_capped_unions: int = 0     # well-formed candidates not decoded because they declare more than MAX_ARMS arms
     warnings: List[str] = field(default_factory=list)
+    correlation_size: int = 4       # the correlation descriptor form (4, 6 or 16 bytes) chosen for this image
+    off_form_unions: int = 0        # non-encapsulated unions that decode only with another form (medium confidence)
 
     @property
     def total_at_least(self) -> int:
@@ -206,7 +209,8 @@ def _confidence(arms: Tuple[fi.Arm, ...], default: fi.Arm, correlation: Optional
 
 def decode_union_at(space: AddressSpace, address: int, section: str = "",
                     work: Optional[List[int]] = None,
-                    capped: Optional[List[int]] = None) -> Optional[UnionFinding]:
+                    capped: Optional[List[int]] = None, *,
+                    forms: Sequence[int] = fi.CORRELATION_SIZES) -> Optional[UnionFinding]:
     """Decode and validate a union at ``address``; return a finding, or ``None`` when it is not a valid union.
 
     A byte that merely happens to be ``0x2a``/``0x2b`` almost never satisfies
@@ -217,12 +221,14 @@ def decode_union_at(space: AddressSpace, address: int, section: str = "",
     its total work.  ``capped``, when given, is a one-element list counting the
     well-formed candidates that were not decoded only because they declare more
     than :data:`~.fmt_interp.MAX_ARMS` arms, so a scan can report the cap.
+    ``forms`` is the order in which a non-encapsulated union's correlation
+    descriptor sizes are tried (the first size that yields a valid union wins).
     """
     opcode = space.byte_at(address)
     if opcode == fi.FC_ENCAPSULATED_UNION:
         return _decode_encapsulated(space, address, section, work, capped)
     if opcode == fi.FC_NON_ENCAPSULATED_UNION:
-        return _decode_non_encapsulated(space, address, section, work, capped)
+        return _decode_non_encapsulated(space, address, section, work, capped, forms)
     return None
 
 
@@ -291,6 +297,8 @@ def _decode_encapsulated(space: AddressSpace, address: int, section: str,
         increment = (switch_byte & 0xF0) >> 4
         if not fi.is_valid_switch_fc(switch_fc):
             return None
+        if not fi.is_valid_encapsulated_increment(increment, switch_fc):
+            return None  # MIDL never emits this increment: not a union header (often pointer-table bytes)
         block = fi.decode_arm_block(space, address + 2, work)
     except LimitError:
         _note_capped(space, address + 2, work, capped)
@@ -303,18 +311,20 @@ def _decode_encapsulated(space: AddressSpace, address: int, section: str,
 
 
 def _decode_non_encapsulated(space: AddressSpace, address: int, section: str,
-                             work: Optional[List[int]], capped: Optional[List[int]] = None) -> Optional[UnionFinding]:
+                             work: Optional[List[int]], capped: Optional[List[int]] = None,
+                             forms: Sequence[int] = fi.CORRELATION_SIZES) -> Optional[UnionFinding]:
     try:
         switch_fc = space.u8(address + 1)
         if not fi.is_valid_switch_fc(switch_fc):
             return None
     except ParseError:
         return None
-    # The 4-byte correlation is the NDR20 default; the robust build appends two flag bytes (6 bytes).
+    # The 4-byte correlation is the NDR20 default; the robust build appends two flag bytes (6 bytes), and
+    # range-on-conformance builds append 10 more bytes of range data (16 bytes).  ``forms`` is the try order.
     capped_bases: List[int] = []
-    for robust in (False, True):
+    for size in forms:
         try:
-            correlation = fi.read_correlation(space, address + 2, robust=robust)
+            correlation = fi.read_correlation(space, address + 2, size=size)
             arms_offset_pos = address + 2 + correlation.size
             arms_base = arms_offset_pos + space.s16(arms_offset_pos)
             block = fi.decode_arm_block(space, arms_base, work)
@@ -361,6 +371,56 @@ def _retain(heap: List[Tuple[Tuple[int, int], UnionFinding]], finding: UnionFind
     return True
 
 
+def _choose_correlation_size(space: AddressSpace, options: AuditOptions, tick,
+                             progress: Optional[Callable[[str], None]]) -> int:
+    """The correlation descriptor size most non-encapsulated union candidates of ``space`` decode with.
+
+    One MIDL build uses one correlation descriptor form for a whole image, so
+    the form is chosen once per image (by which form yields the most valid
+    unions), not per candidate: a coincidental decode with another form then
+    stands out instead of silently winning.  Ties keep the order of
+    :data:`~.fmt_interp.CORRELATION_SIZES` (the 4-byte form first, as before).
+    This pass is bounded by the same candidate and arm caps as the scan; past a
+    cap it stops voting and decides on what it has seen.
+    """
+    votes = {size: 0 for size in fi.CORRELATION_SIZES}
+    work = [0]
+    examined = 0
+    marker = bytes([fi.FC_NON_ENCAPSULATED_UNION])
+    for region in _scanned_regions(space, options):
+        data = region.data
+        length = len(data)
+        window = 0
+        while window < length:
+            if tick is not None:
+                tick()
+            if progress is not None:
+                progress(f"Choosing the correlation descriptor form ({examined} positions)")
+            window_end = min(window + SCAN_WINDOW, length)
+            found = data.find(marker, window, window_end)
+            while found >= 0:
+                if examined >= options.max_candidates or work[0] >= MAX_TOTAL_ARMS:
+                    return _best_size(votes)
+                examined += 1
+                if tick is not None and examined % POLL_CANDIDATES == 0:
+                    tick()
+                address = region.start + found
+                for size in fi.CORRELATION_SIZES:
+                    if _decode_non_encapsulated(space, address, "", work, None, (size,)) is not None:
+                        votes[size] += 1
+                found = data.find(marker, found + 1, window_end)
+            window = window_end
+    return _best_size(votes)
+
+
+def _best_size(votes: Dict[int, int]) -> int:
+    best = fi.CORRELATION_SIZES[0]
+    for size in fi.CORRELATION_SIZES:
+        if votes[size] > votes[best]:
+            best = size
+    return best
+
+
 def scan_space(space: AddressSpace, options: AuditOptions = AuditOptions(), *,
                section_name: Optional[Callable[[int], str]] = None,
                progress: Optional[Callable[[str], None]] = None,
@@ -374,9 +434,18 @@ def scan_space(space: AddressSpace, options: AuditOptions = AuditOptions(), *,
     the score filter, the scan keeps the most dangerous ones (not the first ones
     decoded), so the ranked report never omits a higher-severity union in favour
     of a lower-severity one decoded earlier.
+
+    The correlation descriptor form (4, 6 or 16 bytes) is chosen once for the
+    whole space by a first bounded pass (:func:`_choose_correlation_size`).  A
+    non-encapsulated union is decoded with that form first; one that decodes
+    only with another form is still reported, with ``confidence`` lowered to
+    ``"medium"`` and counted in :attr:`Audit.off_form_unions`.
     """
     audit = Audit()
     tick = cancel_poll(should_cancel)
+    preferred = _choose_correlation_size(space, options, tick, progress)
+    forms = (preferred,) + tuple(size for size in fi.CORRELATION_SIZES if size != preferred)
+    audit.correlation_size = preferred
     heap: List[Tuple[Tuple[int, int], UnionFinding]] = []
     work = [0]
     capped = [0]
@@ -413,9 +482,12 @@ def scan_space(space: AddressSpace, options: AuditOptions = AuditOptions(), *,
                     tick()
                 address = region.start + pos
                 name = section_name(address) if section_name is not None else region.name
-                finding = decode_union_at(space, address, name or region.name, work, capped)
+                finding = decode_union_at(space, address, name or region.name, work, capped, forms=forms)
                 if finding is not None:
                     audit.unions_decoded += 1
+                    if finding.correlation is not None and finding.correlation.size != preferred:
+                        audit.off_form_unions += 1
+                        finding = dataclasses.replace(finding, confidence="medium")
                     if finding.score >= options.min_score:
                         if _retain(heap, finding, options.max_findings):
                             audit.findings_capped = True

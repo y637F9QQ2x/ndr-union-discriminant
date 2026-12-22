@@ -126,3 +126,39 @@ def test_random_bytes_never_crash_the_scan():
         space = AddressSpace([Region(0x2000, data, ".data")]) if data else AddressSpace()
         audit = scan_space(space, AuditOptions(report_scalar_unions=rng.random() < 0.5))
         _check_findings(audit)
+
+
+def _sixteen_byte_blob() -> bytes:
+    fs = FormatString()
+    pd = fs.pointer_descriptor(FC_UP)
+    sd = fs.struct_descriptor(FC_STRUCT)
+    fs.non_encapsulated_union(FC_LONG, [pointer(pd), simple(FC_LONG)], default=no_default(), corr_size=16)
+    fs.non_encapsulated_union(FC_LONG, [pointer(pd), pointer(sd)], default=empty(), corr_size=16,
+                              corr_range=(1, 1000))
+    fs.non_encapsulated_union(FC_LONG, [simple(FC_LONG)], default=no_default(), corr_size=6)
+    fs.encapsulated_union(FC_LONG, [simple(FC_LONG), pointer(pd)], default=empty(), increment=8)
+    return fs.finish()
+
+
+def test_mutated_sixteen_byte_correlation_forms_scan_safely():
+    rng = random.Random(5)
+    blob = _sixteen_byte_blob()
+    clean = scan_space(AddressSpace([Region(0x1000, blob, ".rdata")]), AuditOptions(report_scalar_unions=True))
+    assert clean.correlation_size == 16 and clean.unions_decoded == 4 and clean.off_form_unions == 1
+    for _ in range(ITERATIONS):
+        mutated = mutate(rng, blob)
+        space = AddressSpace([Region(0x1000, mutated, ".rdata")])
+        audit = scan_space(space, AuditOptions(report_scalar_unions=True))
+        _check_findings(audit)
+        assert audit.correlation_size in fi.CORRELATION_SIZES and audit.off_form_unions <= audit.unions_decoded
+        for finding in audit.findings:
+            if finding.correlation is not None:
+                assert finding.correlation.size in fi.CORRELATION_SIZES
+            if finding.kind == "encapsulated":
+                assert fi.is_valid_encapsulated_increment(finding.increment, finding.switch_fc)
+        for offset in range(0, min(len(mutated), 48)):
+            for size in fi.CORRELATION_SIZES:
+                try:
+                    fi.read_correlation(space, 0x1000 + offset, size=size)
+                except ParseError:
+                    pass

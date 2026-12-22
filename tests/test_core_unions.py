@@ -396,3 +396,126 @@ def test_audit_image_does_not_scan_every_section_header_per_candidate(monkeypatc
     assert audit.candidates_examined >= 4000
     assert calls[0] == 0  # one prebuilt bisection lookup per candidate instead of a 4096-header linear scan
     assert audit.findings and audit.findings[0].address == va + start and audit.findings[0].section == ".rdata"
+
+
+# --------------------------------------------------------------------------- correlation descriptor forms
+
+
+@pytest.mark.parametrize("size", [4, 6, 16])
+def test_non_encapsulated_union_decodes_with_each_correlation_form(size):
+    fs = FormatString()
+    pd = fs.pointer_descriptor(FC_UP)
+    start = fs.non_encapsulated_union(FC_LONG, [simple(FC_LONG), pointer(pd)], default=no_default(), corr_size=size)
+    finding = decode_union_at(_space(fs.finish()), 0x1000 + start)
+    assert finding is not None and finding.verdict == "type-confusion-precondition"
+    assert finding.correlation.size == size and finding.correlation.robust == (size > 4)
+
+
+def test_sixteen_byte_form_with_zero_range_bytes_is_not_misread_as_an_arm_offset():
+    # The layout seen in real images: 10 zero range bytes sit where the 6-byte form expects the arm offset.
+    fs = FormatString()
+    pd = fs.pointer_descriptor(FC_UP)
+    for _ in range(3):
+        fs.non_encapsulated_union(FC_SHORT, [pointer(pd), simple(FC_LONG)], default=no_default(), corr_size=16)
+    audit = scan_space(_space(fs.finish()))
+    assert audit.correlation_size == 16 and audit.unions_decoded == 3 and audit.off_form_unions == 0
+    assert all(f.correlation.size == 16 and f.confidence == "high" for f in audit.findings)
+    assert all(f.correlation.range_flags == 0 and f.correlation.range_min is None for f in audit.findings)
+
+
+def test_sixteen_byte_form_exposes_the_range():
+    fs = FormatString()
+    pd = fs.pointer_descriptor(FC_UP)
+    start = fs.non_encapsulated_union(FC_LONG, [pointer(pd), simple(FC_LONG)], default=no_default(), corr_size=16,
+                                      corr_range=(1, 100000))
+    finding = decode_union_at(_space(fs.finish()), 0x1000 + start)
+    corr = finding.correlation
+    assert corr.range_flags == 1 and corr.range_min == 1 and corr.range_max == 100000
+
+
+def test_form_is_chosen_per_image_and_off_form_unions_get_medium_confidence():
+    fs = FormatString()
+    pd = fs.pointer_descriptor(FC_UP)
+    robust = [fs.non_encapsulated_union(FC_LONG, [pointer(pd), simple(FC_LONG)], default=no_default(),
+                                        corr_size=6) for _ in range(3)]
+    odd = fs.non_encapsulated_union(FC_LONG, [pointer(pd), simple(FC_LONG)], default=no_default(), corr_size=16)
+    audit = scan_space(_space(fs.finish()))
+    assert audit.correlation_size == 6 and audit.unions_decoded == 4 and audit.off_form_unions == 1
+    by_address = {f.address - 0x1000: f for f in audit.findings}
+    assert all(by_address[start].confidence == "high" for start in robust)
+    assert by_address[odd].confidence == "medium" and by_address[odd].correlation.size == 16
+
+
+def test_form_tie_keeps_the_four_byte_form_first():
+    fs = FormatString()
+    pd = fs.pointer_descriptor(FC_UP)
+    fs.non_encapsulated_union(FC_LONG, [pointer(pd), simple(FC_LONG)], default=no_default(), corr_size=4)
+    fs.non_encapsulated_union(FC_LONG, [pointer(pd), simple(FC_LONG)], default=no_default(), corr_size=6)
+    audit = scan_space(_space(fs.finish()))
+    assert audit.correlation_size == 4 and audit.unions_decoded == 2 and audit.off_form_unions == 1
+
+
+def test_image_without_non_encapsulated_unions_keeps_the_default_form():
+    audit = audit_image(_three_union_image())
+    assert audit.correlation_size == 4 and audit.off_form_unions == 0
+
+
+def test_form_choice_pass_stops_at_the_candidate_cap():
+    fs = FormatString()
+    pd = fs.pointer_descriptor(FC_UP)
+    fs.non_encapsulated_union(FC_LONG, [pointer(pd), simple(FC_LONG)], default=no_default(), corr_size=4)
+    for _ in range(3):
+        fs.non_encapsulated_union(FC_LONG, [pointer(pd), simple(FC_LONG)], default=no_default(), corr_size=16)
+    audit = scan_space(_space(fs.finish()), AuditOptions(max_candidates=1))
+    assert audit.correlation_size == 4 and audit.candidates_capped  # only the first candidate voted
+
+
+def test_form_choice_pass_is_cancellable(monkeypatch):
+    monkeypatch.setattr(unions, "cancel_poll", functools.partial(cancel_poll, interval=0))
+    calls = []
+
+    def cancel_on_second_poll():
+        calls.append(1)
+        return len(calls) > 1
+
+    monkeypatch.setattr(unions, "POLL_CANDIDATES", 1)
+    fs = FormatString()
+    pd = fs.pointer_descriptor(FC_UP)
+    fs.non_encapsulated_union(FC_LONG, [pointer(pd), simple(FC_LONG)], default=no_default(), corr_size=16)
+    with pytest.raises(AnalysisCancelled):
+        scan_space(_space(fs.finish()), should_cancel=cancel_on_second_poll)
+    assert len(calls) == 2  # cancelled inside the form-choice pass, before the decoding pass
+
+
+def test_decode_union_at_honours_the_form_order():
+    fs = FormatString()
+    pd = fs.pointer_descriptor(FC_UP)
+    start = fs.non_encapsulated_union(FC_LONG, [pointer(pd), simple(FC_LONG)], default=no_default(), corr_size=6)
+    space = _space(fs.finish())
+    assert decode_union_at(space, 0x1000 + start, forms=(4,)) is None
+    assert decode_union_at(space, 0x1000 + start, forms=(16, 6)).correlation.size == 6
+
+
+# --------------------------------------------------------------------------- encapsulated memory increment
+
+
+@pytest.mark.parametrize("increment", [0, 3, 6, 11, 12, 15])
+def test_encapsulated_union_with_an_impossible_increment_is_rejected(increment):
+    fs = FormatString()
+    pd = fs.pointer_descriptor(FC_UP)
+    start = fs.encapsulated_union(FC_LONG, [simple(FC_LONG), pointer(pd)], default=empty(), increment=increment)
+    assert decode_union_at(_space(fs.finish()), 0x1000 + start) is None
+
+
+@pytest.mark.parametrize("switch_fc,increment,ok", [
+    (FC_LONG, 4, True), (FC_LONG, 8, True), (FC_LONG, 2, False), (FC_LONG, 1, False),
+    (FC_SHORT, 2, True), (FC_SHORT, 1, False), (0x01, 1, True), (0x01, 8, True),
+])
+def test_encapsulated_increment_must_cover_the_switch(switch_fc, increment, ok):
+    fs = FormatString()
+    pd = fs.pointer_descriptor(FC_UP)
+    start = fs.encapsulated_union(switch_fc, [simple(FC_LONG), pointer(pd)], default=empty(), increment=increment)
+    finding = decode_union_at(_space(fs.finish()), 0x1000 + start)
+    assert (finding is not None) == ok
+    if ok:
+        assert finding.increment == increment

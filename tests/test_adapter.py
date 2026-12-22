@@ -220,3 +220,28 @@ def test_store_summary_persists_without_marking_the_view_modified(monkeypatch):
     monkeypatch.delattr(bn, "MetadataStoreFlag")  # an older API: the default flags are used
     adapter.store_summary(view, {"format": adapter.METADATA_FORMAT, "version": 1, "findings": 3})
     assert adapter.stored_state(view)["findings"] == 3
+
+
+def test_address_space_from_view_reads_in_chunks_with_progress(monkeypatch):
+    monkeypatch.setattr(adapter, "READ_CHUNK", 8)
+    view = _view_with_union()
+    seen = []
+    space = adapter.address_space_from_view(view, progress=seen.append)
+    assert space.size == len(view) and space.read(BASE, len(view)) == view.read(BASE, len(view))
+    assert len(seen) == -(-len(view) // 8) and all(text.startswith("Reading the view (") for text in seen)
+
+
+def test_address_space_from_view_cancel_raises():
+    with pytest.raises(AnalysisCancelled):
+        adapter.address_space_from_view(_view_with_union(), cancelled=lambda: True)
+
+
+def test_chunked_short_read_stops_and_is_reported(monkeypatch):
+    monkeypatch.setattr(adapter, "READ_CHUNK", 8)
+    view = _view_with_union()
+    original = type(view).read
+    monkeypatch.setattr(type(view), "read", lambda self, addr, length: original(self, addr, length)
+                        if addr == BASE else original(self, addr, length)[:3])
+    warnings = []
+    space = adapter.address_space_from_view(view, warnings=warnings)
+    assert space.size == 8 + 3 and len(warnings) == 1 and f"only 11 of {len(view)} bytes" in warnings[0]

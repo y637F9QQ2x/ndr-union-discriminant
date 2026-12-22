@@ -155,3 +155,33 @@ def test_constant_correlation_whose_high_byte_is_0x59_is_not_a_callback():
 def test_non_constant_correlation_has_no_constant():
     corr = fi.read_correlation(space(bytes([0x20 | 0x08, 0x00]) + struct.pack("<h", -4)), 0x1000)
     assert corr.constant is None and corr.offset == -4
+
+
+def test_read_correlation_sixteen_byte_form():
+    head = bytes([0x20 | 0x06, 0x00]) + struct.pack("<h", 0x20) + struct.pack("<H", 1)
+    no_range = fi.read_correlation(space(head + b"\x00" * 10), 0x1000, size=16)
+    assert no_range.size == 16 and no_range.robust and no_range.range_flags == 0
+    assert no_range.range_min is None and no_range.range_max is None and no_range.offset == 0x20
+    ranged = fi.read_correlation(space(head + bytes([1, 0]) + struct.pack("<II", 2, 0xFFFFFFFF)), 0x1000, size=16)
+    assert ranged.range_flags == 1 and ranged.range_min == 2 and ranged.range_max == 0xFFFFFFFF
+    four = fi.read_correlation(space(head + b"\x00" * 10), 0x1000, size=4)
+    assert four.size == 4 and not four.robust and four.range_flags is None
+
+
+def test_read_correlation_rejects_truncated_long_forms_and_bad_sizes():
+    head = bytes([0x20 | 0x08, 0x00]) + struct.pack("<h", 0)
+    with pytest.raises(ParseError, match="truncated 16-byte"):
+        fi.read_correlation(space(head + b"\x00" * 6), 0x1000, size=16)
+    with pytest.raises(ParseError, match="truncated 6-byte"):
+        fi.read_correlation(space(head + b"\x00"), 0x1000, robust=True)
+    with pytest.raises(ValueError):
+        fi.read_correlation(space(head), 0x1000, size=8)
+    assert fi.CORRELATION_SIZES == (4, 6, 16)
+
+
+def test_switch_size_and_encapsulated_increment():
+    assert fi.switch_size(0x08) == 4 and fi.switch_size(0x06) == 2 and fi.switch_size(0x01) == 1
+    assert fi.switch_size(0x0D) == 2 and fi.switch_size(0x0E) == 4 and fi.switch_size(0x0A) is None
+    assert fi.is_valid_encapsulated_increment(4, 0x08) and fi.is_valid_encapsulated_increment(8, 0x06)
+    assert not fi.is_valid_encapsulated_increment(2, 0x08) and not fi.is_valid_encapsulated_increment(0, 0x01)
+    assert not fi.is_valid_encapsulated_increment(15, 0x01) and not fi.is_valid_encapsulated_increment(4, 0x0A)
