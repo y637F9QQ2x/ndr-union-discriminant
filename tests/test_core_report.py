@@ -124,3 +124,27 @@ def test_summary_line_notes_a_coverage_cap():
     audit.coverage_capped = True
     md = report.markdown_report(audit, "Title", "x.dll")
     assert "(at least; a cap was reached)" in md
+
+
+def test_json_export_names_the_constant_of_a_constant_switch():
+    fs = FormatString()
+    fs.non_encapsulated_union(FC_LONG, [simple(FC_LONG)], default=no_default(), constant_switch=True,
+                              corr_op=0x01, corr_offset=0x2345)
+    image, _va = pe_with_format_string(fs.finish())
+    data = report.export_json(audit_pe(image, AuditOptions(report_scalar_unions=True)), "x")
+    corr = data["findings"][0]["correlation"]
+    assert corr["constant"] == 0x12345 and corr["type"] == "FC_CONSTANT_CONFORMANCE"
+
+
+def test_summary_says_at_least_when_a_union_exceeded_the_arm_cap():
+    from ndr_union_discriminant.core import fmt_interp as fi
+    fs = FormatString()
+    pd = fs.pointer_descriptor(FC_UP)
+    fs.encapsulated_union(FC_LONG, [simple(FC_LONG), pointer(pd)], default=empty())
+    fs.encapsulated_union(FC_LONG, [simple(FC_LONG)] * (fi.MAX_ARMS + 1), default=empty())
+    image, _va = pe_with_format_string(fs.finish())
+    audit = audit_pe(image)
+    assert audit.arms_capped_unions == 1
+    markdown = report.markdown_report(audit, "T", "x")
+    assert "(at least; a cap was reached)" in markdown and "more than 512 arms" in markdown
+    assert any("more than 512 arms" in w for w in report.export_json(audit, "x")["warnings"])

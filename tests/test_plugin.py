@@ -233,3 +233,44 @@ def test_file_name_falls_back_when_display_name_raises(monkeypatch):
     view = view_with_unions(filename="/x/app.dll")
     monkeypatch.setattr(type(view.file), "display_name", property(lambda self: 1 / 0))
     assert plugin._file_name(view) == "app.dll"
+
+
+def test_cached_audit_is_dropped_when_the_view_bytes_are_written():
+    view = view_with_unions()
+    first = plugin.audit_unions(view).audit
+    assert first.findings and plugin.audit_unions(view).audit is first  # cached
+    view.write(first.findings[0].address, b"\x00")  # patch the union opcode away
+    second = plugin.audit_unions(view).audit
+    assert second is not first and not second.findings
+    assert len(view.notifications) == 1  # the watch is registered once per view
+
+
+def test_a_write_during_the_scan_keeps_the_result_out_of_the_cache(monkeypatch):
+    view = view_with_unions()
+    real_scan = plugin.scan_space
+
+    def scan_then_write(*args, **kwargs):
+        audit = real_scan(*args, **kwargs)
+        view.write(BASE, b"\x00")
+        return audit
+
+    monkeypatch.setattr(plugin, "scan_space", scan_then_write)
+    plugin.audit_unions(view)
+    assert plugin.CACHE_KEY not in view.session_data
+
+
+def test_view_that_cannot_report_byte_changes_is_not_cached(monkeypatch):
+    view = view_with_unions()
+    monkeypatch.setattr(type(view), "register_notification", property(lambda self: None))
+    first = plugin.audit_unions(view).audit
+    assert plugin.audit_unions(view).audit is not first and plugin.CACHE_KEY not in view.session_data
+
+
+def test_skipped_segment_marks_the_audit_partial(monkeypatch):
+    from ndr_union_discriminant import bn_adapter
+    view = view_with_unions()
+    monkeypatch.setattr(bn_adapter, "MAX_IMAGE_BYTES", 0)
+    monkeypatch.setattr(bn_adapter.address_space_from_view, "__defaults__", (0, None))
+    task = plugin.audit_unions(view)
+    assert task.audit.coverage_capped and any("not scanned" in w for w in task.audit.warnings)
+    assert "not scanned" in bn.REPORTS[-1][2]

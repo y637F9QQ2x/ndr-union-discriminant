@@ -134,3 +134,24 @@ def test_decode_arm_block_masks_the_count_to_twelve_bits():
     sp = space(body, base=0x1000)
     block = fi.decode_arm_block(sp, 0x1000)
     assert len(block.arms) == 1  # the high nibble flags are ignored
+
+
+def test_read_correlation_constant_of_0x10000_or_more_is_accepted():
+    # FC_CONSTANT_CONFORMANCE: the three bytes after the type byte are a 24-bit constant (high byte first, then the
+    # low 16 bits), not an operator and an offset, so a high byte outside the operator set must not be rejected.
+    data = bytes([fi._CORRELATION_CONSTANT | 0x08, 0x12]) + struct.pack("<H", 0x3456)
+    corr = fi.read_correlation(space(data), 0x1000)
+    assert corr.is_constant and corr.constant == 0x123456 and not corr.client_settable
+    small = fi.read_correlation(space(bytes([fi._CORRELATION_CONSTANT | 0x08, 0x00]) + struct.pack("<H", 7)), 0x1000)
+    assert small.constant == 7
+
+
+def test_constant_correlation_whose_high_byte_is_0x59_is_not_a_callback():
+    data = bytes([fi._CORRELATION_CONSTANT | 0x08, 0x59]) + struct.pack("<H", 1)
+    corr = fi.read_correlation(space(data), 0x1000)
+    assert corr.constant == 0x590001 and not corr.is_callback
+
+
+def test_non_constant_correlation_has_no_constant():
+    corr = fi.read_correlation(space(bytes([0x20 | 0x08, 0x00]) + struct.pack("<h", -4)), 0x1000)
+    assert corr.constant is None and corr.offset == -4

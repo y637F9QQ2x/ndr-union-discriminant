@@ -50,7 +50,9 @@ CLASS_METHODS = {
     ("plugin.py", "BackgroundTaskThread"): ["__init__", "run", "start", "join"],
     ("binaryview.py", "BinaryView"): ["read", "get_comment_at", "set_comment_at", "store_metadata", "query_metadata",
                                       "remove_metadata", "undoable_transaction", "begin_undo_actions",
-                                      "commit_undo_actions", "revert_undo_actions", "show_markdown_report"],
+                                      "commit_undo_actions", "revert_undo_actions", "show_markdown_report",
+                                      "write", "register_notification", "unregister_notification"],
+    ("binaryview.py", "BinaryDataNotification"): ["__init__", "data_written", "data_inserted", "data_removed"],
 }
 CLASS_ATTRIBUTES = {
     ("binaryview.py", "BinaryView"): ["start", "end", "file", "segments", "sections", "session_data",
@@ -59,8 +61,8 @@ CLASS_ATTRIBUTES = {
     ("binaryview.py", "Section"): ["name", "start", "end"],
     ("filemetadata.py", "FileMetadata"): ["filename", "session_id", "display_name"],
 }
-ENUMS = ["Endianness", "MessageBoxButtonResult", "MessageBoxButtonSet", "MessageBoxIcon", "SegmentFlag",
-         "SettingsScope"]
+ENUMS = ["Endianness", "MessageBoxButtonResult", "MessageBoxButtonSet", "MessageBoxIcon", "MetadataStoreFlag",
+         "SegmentFlag", "SettingsScope"]
 
 
 @functools.lru_cache(maxsize=None)
@@ -166,3 +168,24 @@ def test_bv_methods_the_plugin_calls_exist_in_the_real_api():
                     isinstance(node.args[0], ast.Name) and node.args[0].id == "bv":
                 called.add(node.args[1].value)
     assert called and called <= defined, called - defined
+
+
+def test_notification_type_values_match_the_real_api():
+    real = _class(_tree("binaryview.py"), "NotificationType")
+    values = {}
+    for node in real.body:
+        if isinstance(node, ast.Assign) and isinstance(node.targets[0], ast.Name):
+            value = node.value
+            if isinstance(value, ast.BinOp) and isinstance(value.op, ast.LShift) and \
+                    isinstance(value.left, ast.Constant) and isinstance(value.right, ast.Constant):
+                values[node.targets[0].id] = value.left.value << value.right.value  # written as 1 << n
+            elif isinstance(value, ast.Constant):
+                values[node.targets[0].id] = value.value
+    fake_values = {m.name: int(m.value) for m in fake.NotificationType if m.name != "BinaryDataUpdates"}
+    assert fake_values.items() <= values.items()
+    assert int(fake.NotificationType.BinaryDataUpdates) == values["DataWritten"] | values["DataInserted"] | \
+        values["DataRemoved"]
+    combined = next(n for n in real.body if isinstance(n, ast.Assign) and n.targets[0].id == "BinaryDataUpdates")
+    assert {n.id for n in ast.walk(combined.value) if isinstance(n, ast.Name)} == {"DataWritten", "DataInserted",
+                                                                                    "DataRemoved"}
+    assert "BinaryDataNotification" in _exported_names() and "NotificationType" in _exported_names()

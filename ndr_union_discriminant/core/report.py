@@ -96,7 +96,7 @@ def union_comment(finding: UnionFinding) -> str:
 
 def _summary_line(audit: Audit, name: str) -> str:
     total = len(audit.findings)
-    capped = audit.candidates_capped or audit.findings_capped or audit.coverage_capped
+    capped = audit.candidates_capped or audit.findings_capped or audit.coverage_capped or audit.arms_capped_unions > 0
     at_least = " (at least; a cap was reached)" if capped else ""
     if not total:
         return f"No NDR unions were flagged in {name} ({audit.unions_decoded} unions decoded in all)."
@@ -189,6 +189,8 @@ def _finding_json(finding: UnionFinding, include_arms: bool = True) -> Dict[str,
                                 "operator": corr.operator, "operator_name": corr.operator_name,
                                 "offset": corr.offset, "robust": corr.robust,
                                 "client_settable": corr.client_settable}
+        if corr.constant is not None:
+            entry["correlation"]["constant"] = corr.constant
     return entry
 
 

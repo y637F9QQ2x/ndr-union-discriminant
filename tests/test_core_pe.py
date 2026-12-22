@@ -129,3 +129,30 @@ def test_is_pe():
     assert is_pe(data)
     assert not is_pe(b"MZ")
     assert not is_pe(b"XX" + b"\x00" * 200)
+
+
+def _image_with_sections(specs):
+    from ndr_union_discriminant.core.pe import PEImage, SectionInfo
+    sections = tuple(SectionInfo(name, address, vsize, rsize, True, False, False, False)
+                     for name, address, vsize, rsize in specs)
+    return PEImage(AddressSpace(), 0x8664, 8, 0, sections)
+
+
+def test_section_lookup_matches_section_at_for_overlapping_and_empty_sections():
+    import random
+    rng = random.Random(1234)
+    for _round in range(200):
+        specs = []
+        for index in range(rng.randrange(0, 12)):
+            specs.append((f"s{index}", rng.randrange(0, 64), rng.choice([0, 0, 1, 3, 8, 20]),
+                          rng.choice([0, 1, 5, 16])))
+        image = _image_with_sections(specs)
+        lookup = image.section_lookup()
+        for addr in range(-2, 100):
+            assert lookup(addr) is image.section_at(addr), (specs, addr)
+
+
+def test_section_lookup_first_header_wins_on_overlap():
+    image = _image_with_sections([("outer", 0x1000, 0x100, 0), ("inner", 0x1010, 0x10, 0), ("tail", 0x1100, 0, 8)])
+    lookup = image.section_lookup()
+    assert lookup(0x1010).name == "outer" and lookup(0x1104).name == "tail" and lookup(0x1108) is None

@@ -284,3 +284,115 @@ def test_marker_free_region_stays_cancellable(monkeypatch):
     space = AddressSpace([Region(0x1000, b"\x00" * 4096, ".data")])  # no 0x2a/0x2b at all
     with pytest.raises(AnalysisCancelled):
         scan_space(space, should_cancel=lambda: True)
+
+
+# --------------------------------------------------------------------------- unions past the per-union arm cap
+
+
+def _capped_audit(kind):
+    from ndr_union_discriminant.core import fmt_interp as fi
+    fs = FormatString()
+    arms = [simple(FC_LONG)] * (fi.MAX_ARMS + 1)
+    if kind == "encapsulated":
+        start = fs.encapsulated_union(FC_LONG, arms, default=empty())
+    else:
+        start = fs.non_encapsulated_union(FC_LONG, arms, default=empty())
+    audit = scan_space(_space(fs.finish()), AuditOptions(report_scalar_unions=True))
+    return audit, 0x1000 + start
+
+
+@pytest.mark.parametrize("kind", ["encapsulated", "non-encapsulated"])
+def test_union_over_the_arm_cap_is_counted_and_warned_not_silently_dropped(kind):
+    audit, address = _capped_audit(kind)
+    assert audit.arms_capped_unions == 1
+    assert all(f.address != address for f in audit.findings)  # not decoded ...
+    assert any("more than 512 arms" in w and "not decoded" in w for w in audit.warnings)  # ... but reported
+
+
+def test_arm_cap_count_ignores_unmapped_and_invalid_arm_blocks():
+    import struct
+    # Declares 4095 arms but the block is not mapped.
+    unmapped = bytes([0x2A, 0x08]) + struct.pack("<HH", 8, 0x0FFF) + b"\x00" * 32
+    # Declares 600 arms, the block is mapped, but the arm words are offsets to unmapped memory.
+    invalid = bytes([0x2A, 0x08]) + struct.pack("<HH", 8, 600) + (struct.pack("<I", 1) + b"\x00\x70") * 601
+    # Declares 600 arms of a repeated filler byte: the case values repeat.
+    filler = bytes([0x2A, 0x08]) + b"\x07" * (4 + 6 * 600 + 2)
+    for blob in (unmapped, invalid, filler):
+        audit = scan_space(_space(blob))
+        assert audit.arms_capped_unions == 0 and not any("512 arms" in w for w in audit.warnings)
+
+
+def test_arm_cap_check_counts_toward_the_arm_budget(monkeypatch):
+    from ndr_union_discriminant.core import fmt_interp as fi
+    fs = FormatString()
+    fs.encapsulated_union(FC_LONG, [simple(FC_LONG)] * (fi.MAX_ARMS + 1), default=empty())
+    work = [0]
+    capped = [0]
+    space = _space(fs.finish())
+    assert decode_union_at(space, 0x1000, "", work, capped) is None
+    assert capped == [1] and work[0] >= fi.MAX_ARMS + 1
+
+
+def test_constant_switch_of_0x10000_or_more_is_decoded():
+    fs = FormatString()
+    start = fs.non_encapsulated_union(FC_LONG, [simple(FC_LONG)], default=no_default(), constant_switch=True,
+                                      corr_op=0x01, corr_offset=0x0000)
+    finding = decode_union_at(_space(fs.finish()), 0x1000 + start)
+    assert finding is not None and finding.verdict == "missing-default-constant-switch"
+    assert finding.correlation.constant == 0x10000
+
+
+def test_constant_switch_with_high_byte_0x59_is_not_flagged_as_a_callback():
+    fs = FormatString()
+    pd = fs.pointer_descriptor(FC_UP)
+    start = fs.non_encapsulated_union(FC_LONG, [pointer(pd)], default=empty(), constant_switch=True, corr_op=0x59)
+    finding = decode_union_at(_space(fs.finish()), 0x1000 + start)
+    assert finding is not None and "callback-switch" not in finding.flags
+
+
+# --------------------------------------------------------------------------- per-candidate section lookup
+
+
+def _pe_with_many_section_headers(blob, small_headers):
+    """A PE whose LAST header maps ``blob`` after ``small_headers`` tiny unbacked sections (a crafted table)."""
+    import struct
+    pe_off, size_optional, base = 0x80, 0xF0, 0x180000000
+    count = small_headers + 1
+    table = pe_off + 24 + size_optional
+    raw_ptr = (table + count * 40 + 0x1FF) & ~0x1FF
+    out = bytearray(raw_ptr + ((len(blob) + 0x1FF) & ~0x1FF))
+    out[0:2] = b"MZ"
+    struct.pack_into("<I", out, 0x3C, pe_off)
+    struct.pack_into("<4sHHIIIHH", out, pe_off, b"PE\x00\x00", 0x8664, count, 0, 0, 0, size_optional, 0x22)
+    struct.pack_into("<HxxxxxxxxxxxxxxxxxxxxxxQ", out, pe_off + 24, 0x20B, base)
+    for index in range(small_headers):
+        struct.pack_into("<8sIIIIIIHHI", out, table + index * 40, b".s", 1, 0x1000 + index, 0, 0, 0, 0, 0, 0,
+                         RDATA_FLAGS)
+    data_rva = 0x100000
+    struct.pack_into("<8sIIIIIIHHI", out, table + small_headers * 40, b".rdata", len(blob), data_rva,
+                     (len(blob) + 0x1FF) & ~0x1FF, raw_ptr, 0, 0, 0, 0, RDATA_FLAGS)
+    out[raw_ptr:raw_ptr + len(blob)] = blob
+    return bytes(out), base + data_rva
+
+
+def test_audit_image_does_not_scan_every_section_header_per_candidate(monkeypatch):
+    from ndr_union_discriminant.core import pe as pe_mod
+    fs = FormatString()
+    pd = fs.pointer_descriptor(FC_UP)
+    start = fs.encapsulated_union(FC_LONG, [simple(FC_LONG), pointer(pd)], default=empty())
+    fs.raw(b"\x2a\x2b" * 2000)  # many candidates
+    data, va = _pe_with_many_section_headers(fs.finish(), pe_mod.MAX_SECTIONS - 1)
+    image = load_pe(data)
+    assert len(image.sections) == pe_mod.MAX_SECTIONS
+    calls = [0]
+    original = pe_mod.PEImage.section_at
+
+    def counting(self, addr):
+        calls[0] += 1
+        return original(self, addr)
+
+    monkeypatch.setattr(pe_mod.PEImage, "section_at", counting)
+    audit = audit_image(image)
+    assert audit.candidates_examined >= 4000
+    assert calls[0] == 0  # one prebuilt bisection lookup per candidate instead of a 4096-header linear scan
+    assert audit.findings and audit.findings[0].address == va + start and audit.findings[0].section == ".rdata"

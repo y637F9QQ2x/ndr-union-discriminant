@@ -191,10 +191,11 @@ class Correlation:
 
     value_fc: int            # the FC type of the discriminant value (low nibble of byte 0)
     flag: int                # the correlation-type flag (high nibble of byte 0)
-    operator: int            # the correlation operator byte
-    offset: int              # signed offset to the describing field
+    operator: int            # the correlation operator byte (the constant's high byte for a constant)
+    offset: int              # signed offset to the describing field (the constant's low 16 bits for a constant)
     robust: bool             # whether the 6-byte robust form was read
     size: int                # bytes consumed (4 or 6)
+    constant: Optional[int] = None  # the 24-bit discriminant constant, for FC_CONSTANT_CONFORMANCE only
 
     @property
     def type_name(self) -> str:
@@ -211,7 +212,7 @@ class Correlation:
 
     @property
     def is_callback(self) -> bool:
-        return self.operator == _CORRELATION_CALLBACK
+        return not self.is_constant and self.operator == _CORRELATION_CALLBACK
 
     @property
     def client_settable(self) -> bool:
@@ -224,7 +225,10 @@ def read_correlation(space: AddressSpace, position: int, robust: bool = False) -
 
     Raises :class:`ParseError` when the bytes are unmapped, or when the
     correlation-type flag or operator is not a documented value (which also lets
-    a scan reject a byte run that is not really a correlation descriptor).
+    a scan reject a byte run that is not really a correlation descriptor).  For
+    ``FC_CONSTANT_CONFORMANCE`` the three bytes after the first hold a 24-bit
+    constant (high byte first, then the low 16 bits), not an operator and an
+    offset, so no operator check applies and the value is returned as ``constant``.
     """
     first = space.u8(position)
     flag = first & 0xF0
@@ -233,10 +237,13 @@ def read_correlation(space: AddressSpace, position: int, robust: bool = False) -
     offset = space.s16(position + 2)
     if flag not in _CORRELATION_TYPES:
         raise ParseError(f"invalid correlation type {flag:#04x}", position)
-    if operator not in _CORRELATION_OPS:
+    constant: Optional[int] = None
+    if flag == _CORRELATION_CONSTANT:
+        constant = (operator << 16) | space.u16(position + 2)
+    elif operator not in _CORRELATION_OPS:
         raise ParseError(f"invalid correlation operator {operator:#04x}", position + 1)
     size = 6 if robust else 4
-    return Correlation(value_fc, flag, operator, offset, robust, size)
+    return Correlation(value_fc, flag, operator, offset, robust, size, constant)
 
 
 # --------------------------------------------------------------------------- the union_arm_selector

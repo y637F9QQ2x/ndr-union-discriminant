@@ -3,7 +3,9 @@
 Every command that scans the view runs as a cancellable background task.  The
 audit of a view is kept for the session (``bv.session_data``), so a second
 command does not scan again; it is dropped when the view's segments or a
-setting that affects the scan changes.  Only one task runs per view at a time.
+setting that affects the scan changes, and when the view's bytes are written,
+inserted or removed (a data notification watches for that; a view that cannot
+register one is not cached).  Only one task runs per view at a time.
 """
 
 from __future__ import annotations
@@ -30,6 +32,7 @@ __all__ = ["MENU", "SETTINGS_GROUP", "AuditTask", "CommentTask", "ExportTask", "
 MENU = "NDR Union Discriminant Auditor"
 SETTINGS_GROUP = "ndr_union_discriminant"
 CACHE_KEY = "ndr_union_discriminant.audit"
+WATCH_KEY = "ndr_union_discriminant.watch"
 JSON_NAME = "ndr-union-discriminant.json"
 
 _REGISTERED = False
@@ -151,9 +154,72 @@ def cached_audit(bv, options: Options) -> Optional[Audit]:
     return entry[1]
 
 
-def _cache(bv, options: Options, audit: Audit) -> None:
+_NOTIFICATION_BASE = getattr(bn, "BinaryDataNotification", object)
+
+
+class _CacheInvalidator(_NOTIFICATION_BASE):  # type: ignore[misc, valid-type]
+    """Drops the cached audit of a view when its bytes change (a patch, a write, an insert or a removal)."""
+
+    def __init__(self) -> None:
+        updates = getattr(getattr(bn, "NotificationType", None), "BinaryDataUpdates", None)
+        if _NOTIFICATION_BASE is not object and updates is not None:
+            super().__init__(updates)  # only the byte-change callbacks, not every analysis event
+        elif _NOTIFICATION_BASE is not object:
+            super().__init__()
+        self.generation = 0  # bumped on every byte change, so a scan that raced a write is not cached
+
+    def _drop(self, view) -> None:
+        self.generation += 1
+        data = _session(view)
+        if data is not None:
+            data.pop(CACHE_KEY, None)
+
+    def data_written(self, view, offset: int, length: int) -> None:
+        self._drop(view)
+
+    def data_inserted(self, view, offset: int, length: int) -> None:
+        self._drop(view)
+
+    def data_removed(self, view, offset: int, length: int) -> None:
+        self._drop(view)
+
+
+def _watch(bv) -> Optional[_CacheInvalidator]:
+    """The cache invalidator registered on ``bv`` (registered once); ``None`` when the view cannot report byte
+    changes, in which case nothing is cached."""
     data = _session(bv)
-    if data is not None:
+    if data is None:
+        return None
+    watcher = data.get(WATCH_KEY)
+    if isinstance(watcher, _CacheInvalidator):
+        return watcher
+    register_notification = getattr(bv, "register_notification", None)
+    if _NOTIFICATION_BASE is object or not callable(register_notification):
+        return None
+    try:
+        watcher = _CacheInvalidator()
+        register_notification(watcher)
+    except Exception as exc:
+        adapter.log("debug", f"could not watch the view for byte changes: {exc}")
+        return None
+    try:
+        data[WATCH_KEY] = watcher
+    except Exception as exc:  # the session store is an optimization only
+        adapter.log("debug", f"could not cache the audit: {exc}")
+        unregister = getattr(bv, "unregister_notification", None)
+        if callable(unregister):
+            try:
+                unregister(watcher)
+            except Exception:
+                pass
+        return None
+    return watcher
+
+
+def _cache(bv, options: Options, audit: Audit, watcher: Optional[_CacheInvalidator] = None,
+           generation: int = 0) -> None:
+    data = _session(bv)
+    if data is not None and watcher is not None and watcher.generation == generation:
         try:
             data[CACHE_KEY] = (_layout_key(bv, options), audit)
         except Exception as exc:  # the session store is an optimization only
@@ -218,10 +284,16 @@ class _Task(bn.BackgroundTaskThread):
         audit = cached_audit(self.bv, self.options)
         if audit is None:
             self._progress("Reading the view")
-            space = adapter.address_space_from_view(self.bv)
+            watcher = _watch(self.bv)  # before the read, so a write during the scan keeps it out of the cache
+            generation = watcher.generation if watcher is not None else 0
+            coverage: List[str] = []
+            space = adapter.address_space_from_view(self.bv, warnings=coverage)
             audit = scan_space(space, self.options.audit_options(), section_name=adapter.section_namer(self.bv),
                                progress=self._progress, should_cancel=self._cancelled)
-            _cache(self.bv, self.options, audit)
+            if coverage:  # a segment was skipped or read short: the scan is partial
+                audit.coverage_capped = True
+                audit.warnings.extend(coverage)
+            _cache(self.bv, self.options, audit, watcher, generation)
         for warning in audit.warnings:
             adapter.log("warn", warning)
         self.audit = audit

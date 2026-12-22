@@ -63,7 +63,8 @@ Notes:
 
 - Commands that scan the view run as a background task with Cancel; the changes
   of one command are a single undo step. The audit is kept for the session, so a
-  second command does not scan again; changing the segments or a scan setting
+  second command does not scan again; changing the segments or a scan setting,
+  or writing, inserting or removing bytes in the view (for example a patch),
   starts a new scan.
 - The auditor scans a PE's data sections by default. It is a static precondition
   detector: a flagged union is a place to look, not a confirmed vulnerability.
@@ -97,11 +98,13 @@ The analysis in `ndr_union_discriminant.core` works without Binary Ninja, for
 example on a file:
 
 ```python
+import json
+
 from ndr_union_discriminant.core.unions import audit_pe, AuditOptions
 from ndr_union_discriminant.core.report import export_json
 
 audit = audit_pe(open("rpcss.dll", "rb").read(), AuditOptions())
-print(export_json(audit, "rpcss.dll"))
+print(json.dumps(export_json(audit, "rpcss.dll"), indent=2))
 ```
 
 ## Limitations
@@ -122,6 +125,10 @@ print(export_json(audit, "rpcss.dll"))
 - An arm's type is classified by the opcode its offset points at, not by a full
   decode of that type, so "aggregate" covers structs, arrays, strings and nested
   unions without distinguishing them.
+- A union that declares more than 512 arms (the format allows up to 4095) is not
+  decoded. The report and the JSON export carry a warning that counts such
+  candidates (those whose arm block is mapped and starts with valid arms), and
+  the union count is then a lower bound.
 
 ## Prior art
 
@@ -134,11 +141,10 @@ Many thanks to their authors:
 - [RPC-Triage](https://github.com/talha-nazeef-ahmed/RPC-Triage) by
   talha-nazeef-ahmed (MIT license) is the closest prior art for the core idea: a
   Ghidra script that already treats a non-encapsulated union as a type-confusion
-  attack-surface signal and weights its presence when ranking RPC interfaces. It
-  weights the presence of `FC_NON_ENCAPSULATED_UNION`; it does not decode the
-  union body, enumerate arms or case values, detect a missing default arm,
-  classify pointer against scalar arms, or trace whether the `switch_is`
-  discriminant is client-settable, which is what this plugin adds.
+  attack-surface signal and weights the presence of `FC_NON_ENCAPSULATED_UNION`
+  when ranking RPC interfaces. This plugin adds a decode of each union body (arms,
+  case values, the default arm, pointer and scalar classification and the origin
+  of the `switch_is` discriminant) and a per-union verdict.
 - COMFUSION (Yuxing Zhang, Jiahao Cao and others, USENIX Security 2023,
   "Detecting Union Type Confusion in Component Object Model") detects union type
   confusion in compiled Windows COM binaries with MIDL-guided taint and symbolic
@@ -150,8 +156,8 @@ Many thanks to their authors:
   [RpcView](https://github.com/silverf0x/RpcView) (GPL-3.0 license) and
   [NDRaider](https://github.com/zeroscience/NDRaider) by Zero Science Lab
   (MIT OR Apache-2.0 license) all decode the union opcodes as part of
-  reconstructing IDL, a type, or a fuzzing grammar; none emits a union arm or
-  discriminant safety verdict.
+  reconstructing IDL, a type, or a fuzzing grammar; this plugin adds a per-union
+  arm and discriminant verdict.
 
 No code from these projects is used; this implementation follows the public
 Microsoft "RPC NDR Format Strings" documentation and [MS-RPCE] for the

@@ -77,6 +77,31 @@ class MetadataStoreFlag(enum.IntFlag):
     MetadataStoreMarksAnalysisChanged = 2
 
 
+class NotificationType(enum.IntFlag):
+    NotificationBarrier = 1 << 0
+    DataWritten = 1 << 1
+    DataInserted = 1 << 2
+    DataRemoved = 1 << 3
+
+    BinaryDataUpdates = DataWritten | DataInserted | DataRemoved
+
+
+class BinaryDataNotification:
+    """Event callbacks a view delivers to registered instances (the byte-change subset)."""
+
+    def __init__(self, notifications: Optional[NotificationType] = None):
+        self.notifications = notifications
+
+    def data_written(self, view: "BinaryView", offset: int, length: int) -> None:
+        pass
+
+    def data_inserted(self, view: "BinaryView", offset: int, length: int) -> None:
+        pass
+
+    def data_removed(self, view: "BinaryView", offset: int, length: int) -> None:
+        pass
+
+
 # --------------------------------------------------------------------------- shared recorder state
 
 LOG: List[tuple] = []  # (level, text, logger)
@@ -476,6 +501,8 @@ class BinaryView:
         self.reverted = 0
         self._session: Dict[str, Any] = {}
         self._snapshots: List[tuple] = []
+        self.notifications: List[BinaryDataNotification] = []
+        self.metadata_flags: Dict[str, Any] = {}
 
     # -- state snapshots for revert
     def _snapshot(self) -> tuple:
@@ -524,7 +551,20 @@ class BinaryView:
             return 0
         self._data[offset:offset + len(data)] = data
         self.mutations.append(("write", addr))
+        for notify in list(self.notifications):
+            wanted = notify.notifications
+            if wanted is None or wanted & NotificationType.DataWritten:
+                notify.data_written(self, addr, len(data))
         return len(data)
+
+    # -- notifications
+    def register_notification(self, notify: BinaryDataNotification) -> None:
+        if notify not in self.notifications:
+            self.notifications.append(notify)
+
+    def unregister_notification(self, notify: BinaryDataNotification) -> None:
+        if notify in self.notifications:
+            self.notifications.remove(notify)
 
     @property
     def segments(self) -> List[Segment]:
@@ -544,6 +584,7 @@ class BinaryView:
                        isAuto: Optional[bool] = None) -> None:
         _check_metadata(md)
         self._metadata[key] = json.loads(json.dumps(md))
+        self.metadata_flags[key] = flags
 
     def query_metadata(self, key: str) -> Any:
         if key not in self._metadata:

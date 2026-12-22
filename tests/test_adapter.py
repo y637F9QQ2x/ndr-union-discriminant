@@ -187,3 +187,36 @@ def test_store_summary_tolerates_failure(monkeypatch):
     monkeypatch.setattr(type(view), "store_metadata", lambda self, k, v: 1 / 0)
     adapter.store_summary(view, {"format": adapter.METADATA_FORMAT, "version": 1})
     assert any("could not store metadata" in t for _l, t, _g in bn.LOG if _l == "debug")
+
+
+def test_segment_skipped_by_the_byte_cap_is_reported_not_only_logged():
+    view = _view_with_union()
+    warnings = []
+    space = adapter.address_space_from_view(view, max_bytes=0, warnings=warnings)
+    assert space.size == 0 and len(warnings) == 1 and "not scanned" in warnings[0]
+
+
+def test_short_segment_read_is_reported(monkeypatch):
+    view = _view_with_union()
+    monkeypatch.setattr(type(view), "read", lambda self, addr, length: b"\x2a\x08")
+    warnings = []
+    space = adapter.address_space_from_view(view, warnings=warnings)
+    assert space.size == 2 and len(warnings) == 1 and f"only 2 of {len(view)} bytes" in warnings[0]
+    assert any("could be read" in t for _l, t, _g in bn.LOG if _l == "warn")
+
+
+def test_full_read_reports_nothing():
+    warnings = []
+    adapter.address_space_from_view(_view_with_union(), warnings=warnings)
+    assert warnings == []
+
+
+def test_store_summary_persists_without_marking_the_view_modified(monkeypatch):
+    view = _view_with_union()
+    adapter.store_summary(view, {"format": adapter.METADATA_FORMAT, "version": 1})
+    flags = view.metadata_flags[adapter.METADATA_KEY]
+    assert flags == bn.MetadataStoreFlag.MetadataStorePersistent
+    assert not flags & bn.MetadataStoreFlag.MetadataStoreMarksAnalysisChanged
+    monkeypatch.delattr(bn, "MetadataStoreFlag")  # an older API: the default flags are used
+    adapter.store_summary(view, {"format": adapter.METADATA_FORMAT, "version": 1, "findings": 3})
+    assert adapter.stored_state(view)["findings"] == 3

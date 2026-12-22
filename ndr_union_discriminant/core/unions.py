@@ -30,7 +30,7 @@ from types import MappingProxyType
 from typing import Callable, Dict, List, Optional, Tuple
 
 from . import fmt_interp as fi
-from .errors import ParseError, cancel_poll
+from .errors import LimitError, ParseError, cancel_poll
 from .pe import AddressSpace, PEImage, SectionInfo, load_pe
 
 __all__ = [
@@ -49,7 +49,6 @@ POLL_CANDIDATES = 65536
 #: Bytes of a region searched between two cancellation polls, so a marker-free span stays cancellable
 #: and no single C-level ``bytes.find`` runs over a whole multi-gigabyte region at once.
 SCAN_WINDOW = 1 << 18
-
 #: Each verdict and the severity score the report ranks by (higher is more dangerous).
 VERDICT_SCORES = MappingProxyType({
     "type-confusion-precondition": 100,
@@ -129,6 +128,7 @@ class Audit:
     findings_capped: bool = False
     candidates_capped: bool = False
     coverage_capped: bool = False
+    arms_capped_unions: int = 0     # well-formed candidates not decoded because they declare more than MAX_ARMS arms
     warnings: List[str] = field(default_factory=list)
 
     @property
@@ -205,7 +205,8 @@ def _confidence(arms: Tuple[fi.Arm, ...], default: fi.Arm, correlation: Optional
 
 
 def decode_union_at(space: AddressSpace, address: int, section: str = "",
-                    work: Optional[List[int]] = None) -> Optional[UnionFinding]:
+                    work: Optional[List[int]] = None,
+                    capped: Optional[List[int]] = None) -> Optional[UnionFinding]:
     """Decode and validate a union at ``address``; return a finding, or ``None`` when it is not a valid union.
 
     A byte that merely happens to be ``0x2a``/``0x2b`` almost never satisfies
@@ -213,14 +214,53 @@ def decode_union_at(space: AddressSpace, address: int, section: str = "",
     descriptor, an arm block that fits in the section, and arms that each resolve
     to a known descriptor opcode), so a failed decode returns ``None`` rather
     than a finding.  ``work`` accumulates the arms decoded, so a scan can bound
-    its total work.
+    its total work.  ``capped``, when given, is a one-element list counting the
+    well-formed candidates that were not decoded only because they declare more
+    than :data:`~.fmt_interp.MAX_ARMS` arms, so a scan can report the cap.
     """
     opcode = space.byte_at(address)
     if opcode == fi.FC_ENCAPSULATED_UNION:
-        return _decode_encapsulated(space, address, section, work)
+        return _decode_encapsulated(space, address, section, work, capped)
     if opcode == fi.FC_NON_ENCAPSULATED_UNION:
-        return _decode_non_encapsulated(space, address, section, work)
+        return _decode_non_encapsulated(space, address, section, work, capped)
     return None
+
+
+def _plausible_capped_block(space: AddressSpace, arms_base: int, work: Optional[List[int]]) -> bool:
+    """Whether an arm block that declares more than ``MAX_ARMS`` arms would be a valid union but for the cap.
+
+    It must be mapped whole, every arm and the default arm must be valid, the
+    arms must not all be empty, and the case values must be distinct (a union's
+    case labels are unique), so the arm-cap warning counts candidates that look
+    like real unions and not unrelated bytes.  The check stops at the first
+    failing arm, and the arms it examines count toward the scan's arm budget.
+    """
+    try:
+        num_arms = space.u16(arms_base + 2) & 0x0FFF
+        if not space.contains(arms_base, 4 + 6 * num_arms + 2):
+            return False
+        cases = set()
+        typed = False
+        for index in range(num_arms):
+            if work is not None:
+                work[0] += 1
+            record = arms_base + 4 + 6 * index
+            case_value = space.u32(record)
+            arm = fi.classify_arm(space, record + 4)
+            if arm.kind == "invalid" or case_value in cases:
+                return False
+            cases.add(case_value)
+            typed = typed or arm.kind != "empty"
+        default = fi.classify_arm(space, arms_base + 4 + 6 * num_arms)
+    except ParseError:
+        return False
+    return typed and default.kind != "invalid"
+
+
+def _note_capped(space: AddressSpace, arms_base: int, work: Optional[List[int]],
+                 capped: Optional[List[int]]) -> None:
+    if capped is not None and _plausible_capped_block(space, arms_base, work):
+        capped[0] += 1
 
 
 def _valid_arms(block: fi.ArmBlock) -> bool:
@@ -244,7 +284,7 @@ def _finalize(address: int, kind: str, switch_fc: int, block: fi.ArmBlock, secti
 
 
 def _decode_encapsulated(space: AddressSpace, address: int, section: str,
-                         work: Optional[List[int]]) -> Optional[UnionFinding]:
+                         work: Optional[List[int]], capped: Optional[List[int]] = None) -> Optional[UnionFinding]:
     try:
         switch_byte = space.u8(address + 1)
         switch_fc = switch_byte & 0x0F
@@ -252,6 +292,9 @@ def _decode_encapsulated(space: AddressSpace, address: int, section: str,
         if not fi.is_valid_switch_fc(switch_fc):
             return None
         block = fi.decode_arm_block(space, address + 2, work)
+    except LimitError:
+        _note_capped(space, address + 2, work, capped)
+        return None
     except ParseError:
         return None
     if not _valid_arms(block):
@@ -260,7 +303,7 @@ def _decode_encapsulated(space: AddressSpace, address: int, section: str,
 
 
 def _decode_non_encapsulated(space: AddressSpace, address: int, section: str,
-                             work: Optional[List[int]]) -> Optional[UnionFinding]:
+                             work: Optional[List[int]], capped: Optional[List[int]] = None) -> Optional[UnionFinding]:
     try:
         switch_fc = space.u8(address + 1)
         if not fi.is_valid_switch_fc(switch_fc):
@@ -268,16 +311,22 @@ def _decode_non_encapsulated(space: AddressSpace, address: int, section: str,
     except ParseError:
         return None
     # The 4-byte correlation is the NDR20 default; the robust build appends two flag bytes (6 bytes).
+    capped_bases: List[int] = []
     for robust in (False, True):
         try:
             correlation = fi.read_correlation(space, address + 2, robust=robust)
             arms_offset_pos = address + 2 + correlation.size
             arms_base = arms_offset_pos + space.s16(arms_offset_pos)
             block = fi.decode_arm_block(space, arms_base, work)
+        except LimitError:
+            capped_bases.append(arms_base)
+            continue
         except ParseError:
             continue
         if _valid_arms(block):
             return _finalize(address, "non-encapsulated", switch_fc, block, section, None, correlation)
+    if capped is not None and any(_plausible_capped_block(space, base, work) for base in capped_bases):
+        capped[0] += 1
     return None
 
 
@@ -330,6 +379,7 @@ def scan_space(space: AddressSpace, options: AuditOptions = AuditOptions(), *,
     tick = cancel_poll(should_cancel)
     heap: List[Tuple[Tuple[int, int], UnionFinding]] = []
     work = [0]
+    capped = [0]
     examined = 0
     stop = False
     markers = (bytes([fi.FC_ENCAPSULATED_UNION]), bytes([fi.FC_NON_ENCAPSULATED_UNION]))
@@ -363,7 +413,7 @@ def scan_space(space: AddressSpace, options: AuditOptions = AuditOptions(), *,
                     tick()
                 address = region.start + pos
                 name = section_name(address) if section_name is not None else region.name
-                finding = decode_union_at(space, address, name or region.name, work)
+                finding = decode_union_at(space, address, name or region.name, work, capped)
                 if finding is not None:
                     audit.unions_decoded += 1
                     if finding.score >= options.min_score:
@@ -374,6 +424,12 @@ def scan_space(space: AddressSpace, options: AuditOptions = AuditOptions(), *,
     kept.sort(key=lambda f: (-f.score, f.address))
     audit.findings = kept
     audit.candidates_examined = examined
+    audit.arms_capped_unions = capped[0]
+    if audit.arms_capped_unions:
+        audit.warnings.append(f"at least {audit.arms_capped_unions} union candidates declare more than "
+                              f"{fi.MAX_ARMS} arms (the per-union arm cap) and were not decoded; they are not in "
+                              f"the findings, so at least {audit.unions_decoded} unions were decoded and more may "
+                              f"exist")
     if audit.candidates_capped:
         audit.warnings.append(f"a scan cap was reached (candidates examined {examined} of at most "
                               f"{options.max_candidates}, arms decoded {work[0]} of at most {MAX_TOTAL_ARMS}); "
@@ -389,8 +445,10 @@ def audit_image(image: PEImage, options: AuditOptions = AuditOptions(), *,
                 progress: Optional[Callable[[str], None]] = None,
                 should_cancel: Optional[Callable[[], bool]] = None) -> Audit:
     """Scan a parsed :class:`~.pe.PEImage`, naming each finding's section."""
+    lookup = image.section_lookup()  # built once: one bisection per candidate, not a scan of every header
+
     def name_of(address: int) -> str:
-        section = image.section_at(address)
+        section = lookup(address)
         return section.name if section is not None else ""
 
     audit = scan_space(image.space, options, section_name=name_of, progress=progress, should_cancel=should_cancel)

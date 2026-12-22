@@ -20,8 +20,9 @@ would leave its region raises :class:`ParseError` rather than ``IndexError``.
 from __future__ import annotations
 
 import bisect
+import heapq
 from dataclasses import dataclass, field
-from typing import List, Optional, Sequence, Tuple
+from typing import Callable, List, Optional, Sequence, Tuple
 
 from .errors import LimitError, ParseError
 
@@ -179,6 +180,40 @@ class PEImage:
             if section.address <= addr < section.address + max(section.virtual_size, section.raw_size):
                 return section
         return None
+
+    def section_lookup(self) -> Callable[[int], Optional[SectionInfo]]:
+        """A fast ``address -> section`` function that returns exactly what :meth:`section_at` returns.
+
+        :meth:`section_at` scans every header, which a scan calling it once per
+        candidate cannot afford for an image with thousands of section headers.
+        This builds, once, the elementary address intervals between section
+        boundaries with the first (lowest-index) section covering each, so a
+        lookup is one bisection.  Building it is ``O(n log n)`` in the headers.
+        """
+        spans = [(s.address, s.address + max(s.virtual_size, s.raw_size), i) for i, s in enumerate(self.sections)]
+        spans = [span for span in spans if span[1] > span[0]]
+        bounds = sorted({start for start, _end, _i in spans} | {end for _start, end, _i in spans})
+        by_start = sorted(spans)
+        active: List[Tuple[int, int]] = []  # (header index, end), the lowest index on top
+        owners: List[int] = []
+        next_span = 0
+        for bound in bounds:
+            while next_span < len(by_start) and by_start[next_span][0] <= bound:
+                start, end, index = by_start[next_span]
+                heapq.heappush(active, (index, end))
+                next_span += 1
+            while active and active[0][1] <= bound:
+                heapq.heappop(active)
+            owners.append(active[0][0] if active else -1)
+        sections = self.sections
+
+        def lookup(addr: int) -> Optional[SectionInfo]:
+            slot = bisect.bisect_right(bounds, addr) - 1
+            if slot < 0 or owners[slot] < 0:
+                return None
+            return sections[owners[slot]]
+
+        return lookup
 
 
 def _u16(data: bytes, offset: int) -> int:

@@ -66,11 +66,15 @@ def show_report(bv, title: str, markdown: str, plaintext: str) -> None:
 # --------------------------------------------------------------------------- view -> core inputs
 
 
-def address_space_from_view(bv, max_bytes: int = MAX_IMAGE_BYTES) -> AddressSpace:
+def address_space_from_view(bv, max_bytes: int = MAX_IMAGE_BYTES,
+                            warnings: Optional[List[str]] = None) -> AddressSpace:
     """Every readable segment of ``bv`` (the whole view when it has none) as an :class:`AddressSpace`.
 
     Only the file-backed part of a segment is read; a view that reserves far
-    more than it backs does not make the scan allocate the gap.
+    more than it backs does not make the scan allocate the gap.  A segment
+    skipped by the ``max_bytes`` cap, or read short, is logged at warn level and,
+    when ``warnings`` is given, described there too, so the report and export
+    can say the scan was partial.
     """
     regions: List[Region] = []
     total = 0
@@ -85,9 +89,19 @@ def address_space_from_view(bv, max_bytes: int = MAX_IMAGE_BYTES) -> AddressSpac
             continue
         backed = max(0, min(length, int(data_length)))
         if total + backed > max_bytes:
-            log("warn", f"the view is larger than {max_bytes:#x} bytes; the segment at {start:#x} is not scanned")
+            message = (f"the view is larger than {max_bytes:#x} bytes; the segment at {start:#x} "
+                       f"({backed} bytes) is not scanned")
+            log("warn", message)
+            if warnings is not None:
+                warnings.append(message)
             continue
         data = bytes(bv.read(start, backed) or b"") if backed else b""
+        if len(data) < backed:
+            message = (f"only {len(data)} of {backed} bytes of the segment at {start:#x} could be read; "
+                       f"the rest is not scanned")
+            log("warn", message)
+            if warnings is not None:
+                warnings.append(message)
         total += len(data)
         regions.append(Region(start, data, "", readable, writable, executable))
     return AddressSpace(regions)
@@ -211,8 +225,17 @@ def stored_state(bv) -> Optional[Dict[str, Any]]:
 
 
 def store_summary(bv, summary: Dict[str, Any]) -> None:
-    """Store an audit summary in the view metadata; failures are logged, never raised."""
+    """Store an audit summary in the view metadata; failures are logged, never raised.
+
+    The summary is re-derivable, so it is stored persistent but without
+    ``MetadataStoreMarksAnalysisChanged``: a read-only audit does not mark the
+    view as modified.  APIs without ``MetadataStoreFlag`` get the default flags.
+    """
+    persistent = getattr(getattr(bn, "MetadataStoreFlag", None), "MetadataStorePersistent", None)
     try:
-        bv.store_metadata(METADATA_KEY, summary)
+        if persistent is None:
+            bv.store_metadata(METADATA_KEY, summary)
+        else:
+            bv.store_metadata(METADATA_KEY, summary, flags=persistent)
     except Exception as exc:
         log("debug", f"could not store metadata: {exc}")
