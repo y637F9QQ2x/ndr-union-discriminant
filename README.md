@@ -122,7 +122,8 @@ print(json.dumps(export_json(audit, "rpcss.dll"), indent=2))
   (see below), the form is chosen per image as the one most union candidates
   decode with; a union that decodes only with another form is still reported,
   with `medium` confidence, and the report's Scan section counts such unions.
-  When two forms tie, no union is marked off-form and the Scan section says so.
+  When forms tie, only a union that decodes with none of the tied forms is
+  marked off-form, and the Scan section says the vote was tied.
 - An encapsulated union is reported only when its memory increment (the arm
   offset after the discriminant) is 1, 2, 4 or 8 and at least the discriminant
   size, the values MIDL emits; other byte runs that start with the opcode are

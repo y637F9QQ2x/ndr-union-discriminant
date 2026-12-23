@@ -155,7 +155,7 @@ def metadata_truncation_warning(findings: int) -> str:
 def _form_notes(audit: Audit) -> str:
     notes = ""
     if audit.correlation_form_ambiguous:
-        notes += "; two forms tied in the vote, so no union was marked off-form"
+        notes += "; forms tied in the vote, so only unions that decode with none of the tied forms count as off-form"
     if audit.correlation_form_capped:
         notes += "; chosen from a prefix of the image (a cap was reached)"
     return notes

@@ -459,6 +459,22 @@ def test_form_tie_keeps_the_four_byte_form_first():
     assert sorted(f.correlation.size for f in audit.findings) == [4, 6]
 
 
+def test_form_tie_still_marks_a_union_of_a_losing_form_off_form():
+    # Votes {4: 2, 6: 2, 16: 1}: 4 and 6 tie, but the 16-byte form clearly lost.
+    fs = FormatString()
+    pd = fs.pointer_descriptor(FC_UP)
+    tied = [fs.non_encapsulated_union(FC_LONG, [pointer(pd), simple(FC_LONG)], default=no_default(), corr_size=size)
+            for size in (4, 6, 4, 6)]  # interleaved: two adjacent 4-byte unions would also decode as 6-byte
+    odd = fs.non_encapsulated_union(FC_LONG, [pointer(pd), simple(FC_LONG)], default=no_default(), corr_size=16)
+    audit = scan_space(_space(fs.finish()))
+    assert audit.correlation_size == 4 and audit.unions_decoded == 5
+    assert audit.correlation_form_ambiguous and audit.off_form_unions == 1
+    by_address = {f.address - 0x1000: f for f in audit.findings}
+    assert all(by_address[start].confidence == "high" for start in tied)
+    assert sorted(by_address[start].correlation.size for start in tied) == [4, 4, 6, 6]
+    assert by_address[odd].confidence == "medium" and by_address[odd].correlation.size == 16
+
+
 def test_clear_form_majority_is_not_ambiguous():
     fs = FormatString()
     pd = fs.pointer_descriptor(FC_UP)

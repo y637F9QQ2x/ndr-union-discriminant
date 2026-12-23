@@ -204,7 +204,7 @@ def test_reports_show_an_ambiguous_or_capped_form_vote():
     audit.correlation_form_ambiguous = True
     audit.correlation_form_capped = True
     md = report.markdown_report(audit, "Title", "sample.dll")
-    assert "two forms tied in the vote, so no union was marked off-form" in md
+    assert "forms tied in the vote, so only unions that decode with none of the tied forms count as off-form" in md
     assert "chosen from a prefix of the image (a cap was reached)" in md
     data = report.export_json(audit, "x")
     assert data["correlation_form_ambiguous"] is True and data["correlation_form_capped"] is True
