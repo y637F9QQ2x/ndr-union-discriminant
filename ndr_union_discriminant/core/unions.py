@@ -43,7 +43,9 @@ __all__ = [
 MAX_CANDIDATES = 8_000_000
 #: Hard cap on the findings one run keeps (reporting "at least N" past it).
 MAX_FINDINGS = 100_000
-#: Hard cap on the total arms decoded across a scan (bounds the work a crafted section can cause).
+#: Hard cap on the total arms decoded across a scan, both passes together (bounds the work a crafted section
+#: can cause).  The correlation-form vote charges the same counter and stops at half of it, so the
+#: candidate scan always keeps at least the other half.
 MAX_TOTAL_ARMS = 4_000_000
 #: Candidate positions between two cancellation polls and progress updates.
 POLL_CANDIDATES = 65536
@@ -133,6 +135,8 @@ class Audit:
     warnings: List[str] = field(default_factory=list)
     correlation_size: int = 4       # the correlation descriptor form (4, 6 or 16 bytes) chosen for this image
     off_form_unions: int = 0        # non-encapsulated unions that decode only with another form (medium confidence)
+    correlation_form_capped: bool = False     # the form vote stopped at a cap and saw only a prefix of the image
+    correlation_form_ambiguous: bool = False  # two forms tied in the vote, so no union was marked off-form
 
     @property
     def total_at_least(self) -> int:
@@ -372,19 +376,22 @@ def _retain(heap: List[Tuple[Tuple[int, int], UnionFinding]], finding: UnionFind
 
 
 def _choose_correlation_size(space: AddressSpace, options: AuditOptions, tick,
-                             progress: Optional[Callable[[str], None]]) -> int:
+                             progress: Optional[Callable[[str], None]],
+                             work: List[int]) -> Tuple[int, bool, bool, int]:
     """The correlation descriptor size most non-encapsulated union candidates of ``space`` decode with.
 
     One MIDL build uses one correlation descriptor form for a whole image, so
     the form is chosen once per image (by which form yields the most valid
     unions), not per candidate: a coincidental decode with another form then
     stands out instead of silently winning.  Ties keep the order of
-    :data:`~.fmt_interp.CORRELATION_SIZES` (the 4-byte form first, as before).
-    This pass is bounded by the same candidate and arm caps as the scan; past a
-    cap it stops voting and decides on what it has seen.
+    :data:`~.fmt_interp.CORRELATION_SIZES` (the 4-byte form first, as before)
+    but are reported as ambiguous.  The arms this pass decodes are charged to
+    ``work``, the scan's own counter, and the pass stops at half of
+    :data:`MAX_TOTAL_ARMS` or at the candidate cap; past a cap it decides on
+    what it has seen.  Returns ``(size, capped, ambiguous, examined)``.
     """
     votes = {size: 0 for size in fi.CORRELATION_SIZES}
-    work = [0]
+    budget = MAX_TOTAL_ARMS // 2
     examined = 0
     marker = bytes([fi.FC_NON_ENCAPSULATED_UNION])
     for region in _scanned_regions(space, options):
@@ -399,8 +406,8 @@ def _choose_correlation_size(space: AddressSpace, options: AuditOptions, tick,
             window_end = min(window + SCAN_WINDOW, length)
             found = data.find(marker, window, window_end)
             while found >= 0:
-                if examined >= options.max_candidates or work[0] >= MAX_TOTAL_ARMS:
-                    return _best_size(votes)
+                if examined >= options.max_candidates or work[0] >= budget:
+                    return _best_size(votes), True, _is_tied(votes), examined
                 examined += 1
                 if tick is not None and examined % POLL_CANDIDATES == 0:
                     tick()
@@ -410,7 +417,7 @@ def _choose_correlation_size(space: AddressSpace, options: AuditOptions, tick,
                         votes[size] += 1
                 found = data.find(marker, found + 1, window_end)
             window = window_end
-    return _best_size(votes)
+    return _best_size(votes), False, _is_tied(votes), examined
 
 
 def _best_size(votes: Dict[int, int]) -> int:
@@ -419,6 +426,12 @@ def _best_size(votes: Dict[int, int]) -> int:
         if votes[size] > votes[best]:
             best = size
     return best
+
+
+def _is_tied(votes: Dict[int, int]) -> bool:
+    """Whether the winning form has no clear lead: another form has as many (non-zero) votes."""
+    top = max(votes.values())
+    return top > 0 and sum(1 for count in votes.values() if count == top) > 1
 
 
 def scan_space(space: AddressSpace, options: AuditOptions = AuditOptions(), *,
@@ -439,15 +452,20 @@ def scan_space(space: AddressSpace, options: AuditOptions = AuditOptions(), *,
     whole space by a first bounded pass (:func:`_choose_correlation_size`).  A
     non-encapsulated union is decoded with that form first; one that decodes
     only with another form is still reported, with ``confidence`` lowered to
-    ``"medium"`` and counted in :attr:`Audit.off_form_unions`.
+    ``"medium"`` and counted in :attr:`Audit.off_form_unions`, unless two forms
+    tied in the vote (:attr:`Audit.correlation_form_ambiguous`), in which case
+    no union is marked off-form.  The vote and the scan share one arm counter,
+    so :data:`MAX_TOTAL_ARMS` bounds both passes together.
     """
     audit = Audit()
     tick = cancel_poll(should_cancel)
-    preferred = _choose_correlation_size(space, options, tick, progress)
+    work = [0]
+    preferred, form_capped, ambiguous, voted = _choose_correlation_size(space, options, tick, progress, work)
     forms = (preferred,) + tuple(size for size in fi.CORRELATION_SIZES if size != preferred)
     audit.correlation_size = preferred
+    audit.correlation_form_capped = form_capped
+    audit.correlation_form_ambiguous = ambiguous
     heap: List[Tuple[Tuple[int, int], UnionFinding]] = []
-    work = [0]
     capped = [0]
     examined = 0
     stop = False
@@ -485,7 +503,8 @@ def scan_space(space: AddressSpace, options: AuditOptions = AuditOptions(), *,
                 finding = decode_union_at(space, address, name or region.name, work, capped, forms=forms)
                 if finding is not None:
                     audit.unions_decoded += 1
-                    if finding.correlation is not None and finding.correlation.size != preferred:
+                    if (not ambiguous and finding.correlation is not None
+                            and finding.correlation.size != preferred):
                         audit.off_form_unions += 1
                         finding = dataclasses.replace(finding, confidence="medium")
                     if finding.score >= options.min_score:
@@ -497,6 +516,10 @@ def scan_space(space: AddressSpace, options: AuditOptions = AuditOptions(), *,
     audit.findings = kept
     audit.candidates_examined = examined
     audit.arms_capped_unions = capped[0]
+    if audit.correlation_form_capped:
+        audit.warnings.append(f"the correlation descriptor form was chosen from the first {voted} union candidate "
+                              f"positions only (a cap was reached: candidates {options.max_candidates}, arms "
+                              f"{MAX_TOTAL_ARMS // 2} for this pass)")
     if audit.arms_capped_unions:
         audit.warnings.append(f"at least {audit.arms_capped_unions} union candidates declare more than "
                               f"{fi.MAX_ARMS} arms (the per-union arm cap) and were not decoded; they are not in "

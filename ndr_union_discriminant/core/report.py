@@ -123,11 +123,11 @@ def switch_source(finding: UnionFinding) -> str:
     if corr.is_constant:
         return f"constant {corr.constant if corr.constant is not None else 0:#x}"
     if corr.is_callback:
-        source = f"expression callback {corr.offset}"
+        source = f"expression callback {corr.offset & 0xFFFF}"  # an unsigned index, not a signed offset
     elif corr.flag == 0x20:
-        source = f"top-level parameter at stack offset {corr.offset:#x}"
+        source = f"top-level parameter at stack offset {corr.offset & 0xFFFF:#x}"
     elif corr.flag == 0x80:
-        source = f"top-level multidimensional parameter at stack offset {corr.offset:#x}"
+        source = f"top-level multidimensional parameter at stack offset {corr.offset & 0xFFFF:#x}"
     elif corr.flag == 0x10:
         source = f"field at offset {corr.offset} from the pointer"
     else:
@@ -150,6 +150,15 @@ def metadata_truncation_warning(findings: int) -> str:
     """The warning for a stored view summary that keeps only the first :data:`MAX_METADATA_FINDINGS` entries."""
     return (f"the summary stored in the view metadata lists only the first {MAX_METADATA_FINDINGS} of {findings} "
             f"findings; the report and the JSON export list them all")
+
+
+def _form_notes(audit: Audit) -> str:
+    notes = ""
+    if audit.correlation_form_ambiguous:
+        notes += "; two forms tied in the vote, so no union was marked off-form"
+    if audit.correlation_form_capped:
+        notes += "; chosen from a prefix of the image (a cap was reached)"
+    return notes
 
 
 def markdown_report(audit: Audit, title: str, name: str) -> str:
@@ -184,7 +193,8 @@ def markdown_report(audit: Audit, title: str, name: str) -> str:
               f"- Candidate positions examined: {audit.candidates_examined}",
               f"- Unions decoded: {audit.unions_decoded}",
               f"- Correlation descriptor form: {audit.correlation_size} bytes"
-              f" ({audit.off_form_unions} unions decoded only with another form, medium confidence)", ""]
+              f" ({audit.off_form_unions} unions decoded only with another form, medium confidence)"
+              + _form_notes(audit), ""]
     warnings = list(audit.warnings) + _metadata_note(audit)
     if warnings:
         lines += ["## Warnings", ""] + [f"- {md_escape(w)}" for w in warnings] + [""]
@@ -286,6 +296,8 @@ def export_json(audit: Audit, name: str = "") -> Dict[str, Any]:
         "max_json_arms": MAX_JSON_ARMS,
         "correlation_size": audit.correlation_size,
         "off_form_unions": audit.off_form_unions,
+        "correlation_form_capped": audit.correlation_form_capped,
+        "correlation_form_ambiguous": audit.correlation_form_ambiguous,
         "findings": findings,
         "warnings": warnings,
     }

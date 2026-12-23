@@ -452,7 +452,68 @@ def test_form_tie_keeps_the_four_byte_form_first():
     fs.non_encapsulated_union(FC_LONG, [pointer(pd), simple(FC_LONG)], default=no_default(), corr_size=4)
     fs.non_encapsulated_union(FC_LONG, [pointer(pd), simple(FC_LONG)], default=no_default(), corr_size=6)
     audit = scan_space(_space(fs.finish()))
-    assert audit.correlation_size == 4 and audit.unions_decoded == 2 and audit.off_form_unions == 1
+    assert audit.correlation_size == 4 and audit.unions_decoded == 2
+    # A tie is equal evidence for both forms: neither union is marked off-form or downgraded.
+    assert audit.correlation_form_ambiguous and audit.off_form_unions == 0
+    assert all(f.confidence == "high" for f in audit.findings)
+    assert sorted(f.correlation.size for f in audit.findings) == [4, 6]
+
+
+def test_clear_form_majority_is_not_ambiguous():
+    fs = FormatString()
+    pd = fs.pointer_descriptor(FC_UP)
+    for _ in range(2):
+        fs.non_encapsulated_union(FC_LONG, [pointer(pd), simple(FC_LONG)], default=no_default(), corr_size=6)
+    fs.non_encapsulated_union(FC_LONG, [pointer(pd), simple(FC_LONG)], default=no_default(), corr_size=4)
+    audit = scan_space(_space(fs.finish()))
+    assert audit.correlation_size == 6 and not audit.correlation_form_ambiguous and audit.off_form_unions == 1
+
+
+def test_form_vote_cap_is_reported():
+    fs = FormatString()
+    pd = fs.pointer_descriptor(FC_UP)
+    fs.non_encapsulated_union(FC_LONG, [pointer(pd), simple(FC_LONG)], default=no_default(), corr_size=4)
+    for _ in range(3):
+        fs.non_encapsulated_union(FC_LONG, [pointer(pd), simple(FC_LONG)], default=no_default(), corr_size=16)
+    audit = scan_space(_space(fs.finish()), AuditOptions(max_candidates=1))
+    assert audit.correlation_form_capped and audit.correlation_size == 4
+    assert any("correlation descriptor form was chosen from the first 1 " in w for w in audit.warnings)
+    uncapped = scan_space(_space(fs.finish()))
+    assert not uncapped.correlation_form_capped and uncapped.correlation_size == 16
+    assert not any("correlation descriptor form" in w for w in uncapped.warnings)
+
+
+def test_form_vote_and_scan_share_the_total_arm_budget(monkeypatch):
+    from ndr_union_discriminant.core import fmt_interp as fi
+    fs = FormatString()
+    pd = fs.pointer_descriptor(FC_UP)
+    for _ in range(20):
+        fs.non_encapsulated_union(FC_LONG, [pointer(pd), simple(FC_LONG)], default=no_default(), corr_size=16)
+    blob = fs.finish()
+    total = [0]
+    original = fi.decode_arm_block
+
+    def counting(space, arms_base, work=None):
+        before = work[0] if work is not None else 0
+        try:
+            return original(space, arms_base, work)
+        finally:
+            if work is not None:
+                total[0] += work[0] - before
+
+    monkeypatch.setattr(fi, "decode_arm_block", counting)
+    unbounded = scan_space(_space(blob))
+    assert unbounded.unions_decoded == 20 and not unbounded.correlation_form_capped
+    full_work = total[0]
+    budget = 30
+    assert full_work > 2 * budget  # without a shared counter both passes would each spend up to the budget
+    monkeypatch.setattr(unions, "MAX_TOTAL_ARMS", budget)
+    total[0] = 0
+    audit = scan_space(_space(blob))
+    per_candidate = 3 * 3  # at most three forms, each decoding two arms and the default
+    assert total[0] <= budget + per_candidate
+    assert audit.correlation_form_capped and audit.candidates_capped
+    assert any("correlation descriptor form was chosen" in w for w in audit.warnings)
 
 
 def test_image_without_non_encapsulated_unions_keeps_the_default_form():

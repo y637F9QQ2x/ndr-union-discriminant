@@ -184,6 +184,36 @@ def test_switch_source_describes_each_correlation_kind():
     assert report.switch_source(replace(encap, increment=None)) == "inline discriminant in the union"
 
 
+def test_switch_source_shows_stack_offsets_and_callback_indexes_unsigned():
+    from dataclasses import replace
+    finding, _fi = _finding_with(corr_offset=0x20)
+    corr = finding.correlation
+    top = replace(finding, correlation=replace(corr, flag=0x20, offset=-0x7FF0))  # raw 0x8010
+    assert report.switch_source(top).startswith("top-level parameter at stack offset 0x8010,")
+    multid = replace(finding, correlation=replace(corr, flag=0x80, offset=-1))
+    assert report.switch_source(multid).startswith("top-level multidimensional parameter at stack offset 0xffff,")
+    callback, _fi = _finding_with(corr_op=0x59, corr_offset=3)
+    big = replace(callback, correlation=replace(callback.correlation, offset=-0x8000))  # raw index 0x8000
+    assert report.switch_source(big).startswith("expression callback 32768, ")
+    field = replace(finding, correlation=replace(corr, flag=0x00, operator=0, offset=-0x7FF0))
+    assert report.switch_source(field).startswith("field at offset -32752 from the enclosing structure")
+
+
+def test_reports_show_an_ambiguous_or_capped_form_vote():
+    audit = _audit()
+    audit.correlation_form_ambiguous = True
+    audit.correlation_form_capped = True
+    md = report.markdown_report(audit, "Title", "sample.dll")
+    assert "two forms tied in the vote, so no union was marked off-form" in md
+    assert "chosen from a prefix of the image (a cap was reached)" in md
+    data = report.export_json(audit, "x")
+    assert data["correlation_form_ambiguous"] is True and data["correlation_form_capped"] is True
+    plain = report.markdown_report(_audit(), "Title", "sample.dll")
+    assert "tied in the vote" not in plain and "prefix of the image" not in plain
+    clean = report.export_json(_audit(), "x")
+    assert clean["correlation_form_ambiguous"] is False and clean["correlation_form_capped"] is False
+
+
 def test_reports_list_switch_sources_and_the_form_without_changing_existing_rows():
     audit = _audit()
     md = report.markdown_report(audit, "Title", "sample.dll")
