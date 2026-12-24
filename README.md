@@ -1,12 +1,12 @@
 # NDR Union Discriminant Auditor
 
-Finds every NDR (MIDL) union in a Windows PE's type format strings and reports a
-union arm and discriminant integrity verdict: a static precondition detector for
-the RPC and COM union type-confusion bug class. For each
-`FC_ENCAPSULATED_UNION` and `FC_NON_ENCAPSULATED_UNION` it decodes the switch
-type, every arm (case value and arm type) and the trailing default arm, then
-flags the conditions that let a client pick an arm whose type does not match the
-memory it is applied to.
+A static precondition detector for the RPC and COM union type-confusion bug
+class. It finds the NDR (MIDL) unions in a Windows PE's NDR20 type format
+strings and gives each one a union arm and discriminant integrity verdict. For
+each `FC_ENCAPSULATED_UNION` and `FC_NON_ENCAPSULATED_UNION` it decodes the
+switch type, every arm (case value and arm type) and the trailing default arm,
+then flags the conditions that let a client pick an arm whose type does not
+match the memory it is applied to.
 
 All commands are in the `Plugins > NDR Union Discriminant Auditor` menu; the
 settings are under `Settings > NDR Union Discriminant Auditor` (keys
@@ -15,33 +15,37 @@ settings are under `Settings > NDR Union Discriminant Auditor` (keys
 
 ## Features
 
-- **Decodes union bodies, not just their presence.** For each union opcode in a
-  type format string the auditor reads the `union_arm_selector`: the memory
-  size, the arm count, each `(case value, arm type)` pair and the trailing
-  default arm. Arm types are resolved to a scalar base type, a pointer, an
-  aggregate (struct, array, string or nested union) or an empty arm, following
-  the one signed offset an arm may carry to the opcode of its target descriptor.
-- **Flags the type-confusion preconditions.** Each finding carries a verdict and
-  a set of flags:
-  - `mixed-pointer-scalar`: the union has both a pointer arm and a scalar arm,
-    so one discriminant reads the same bytes as a pointer and another reads them
-    as an integer.
-  - `no-default-arm` / `empty-default-arm`: a mismatched discriminant raises an
-    exception (an availability signal) or is silently dropped.
-  - `client-settable-switch`: for a non-encapsulated union, the `switch_is`
-    correlation descriptor is not a constant, so the discriminant is derived
-    from client-supplied data; an encapsulated union carries its discriminant
-    inline on the wire (`inline-discriminant`).
-  - `multiple-pointer-arms`, `pointer-and-aggregate-arms`, `callback-switch`.
-- **Ranks findings by a verdict** from `type-confusion-precondition` (mixed
-  arms with a client-settable switch) down to `scalar-union`, and reports them
-  as a Markdown table, as comments in the view, or as JSON.
-- **Offline and self-contained.** The core parses the PE's bytes and reads the
-  format strings itself; it needs no Binary Ninja analysis, so the same analysis
-  runs over a file without the product.
-- **Bounded and honest.** Every read is bounds-checked against its section, the
-  arm count and the candidates examined are capped, and when a cap is reached
-  the report says "at least N" rather than silently dropping findings.
+For each union opcode in a type format string the auditor reads the
+`union_arm_selector`: the memory size, the arm count, each `(case value, arm
+type)` pair and the trailing default arm. Arm types are resolved to a scalar
+base type, a pointer, an aggregate (struct, array, string or nested union) or an
+empty arm, following the one signed offset an arm may carry to the opcode of its
+target descriptor.
+
+Each finding carries a verdict and a set of flags:
+
+- `mixed-pointer-scalar`: the union has both a pointer arm and a scalar arm,
+  so one discriminant reads the same bytes as a pointer and another reads them
+  as an integer.
+- `no-default-arm`: a mismatched discriminant raises an exception (an
+  availability signal).
+- `empty-default-arm`: a mismatched discriminant is dropped without an error.
+- `client-settable-switch`: for a non-encapsulated union, the `switch_is`
+  correlation descriptor is not a constant, so the discriminant is derived
+  from client-supplied data.
+- `inline-discriminant`: an encapsulated union carries its discriminant inline
+  on the wire.
+- `multiple-pointer-arms`, `pointer-and-aggregate-arms`, `callback-switch`.
+
+Findings are ranked by verdict, from `type-confusion-precondition` (mixed arms
+with a client-settable switch) down to `scalar-union`, and the auditor reports
+them as a Markdown table, as comments in the view, or as JSON.
+
+The core parses the PE's bytes and reads the format strings itself, so it needs
+no Binary Ninja analysis and also runs on a file outside Binary Ninja. Every
+read is bounds-checked against its section, the arm count and the number of
+candidates examined are capped, and when a cap is reached the report says "at
+least N".
 
 ## Installation
 
@@ -66,14 +70,11 @@ Notes:
   second command does not scan again; changing the segments or a scan setting,
   or writing, inserting or removing bytes in the view (for example a patch),
   starts a new scan.
-- The auditor scans a PE's data sections by default. It is a static precondition
-  detector: a flagged union is a place to look, not a confirmed vulnerability.
-  Confirming one needs the server's access checks and the surrounding
-  marshalling, which this plugin does not model.
-- The scan is heuristic over a section's bytes: a union is reported only when it
-  decodes cleanly (a valid switch type, a well-formed correlation descriptor and
-  arms that each resolve to a known descriptor opcode), which rejects almost all
-  unrelated bytes, but a hand-crafted byte run could still imitate one.
+- The auditor scans a PE's data sections by default.
+- Detection is heuristic and works on a section's raw bytes. A union is
+  reported only when it decodes cleanly (a valid switch type, a well-formed
+  correlation descriptor and arms that each resolve to a known descriptor
+  opcode); a hand-crafted byte run could still imitate one.
 - The report lists, for each finding, where the discriminant comes from (a
   top-level parameter at a stack offset, a structure field, a constant, an
   expression callback, or the inline discriminant of an encapsulated union) and
@@ -99,8 +100,8 @@ info = bv.query_metadata("ndr_union_discriminant.state")
 info["findings"], info["entries"][0]["address"], info["entries"][0]["verdict"]
 ```
 
-The analysis in `ndr_union_discriminant.core` works without Binary Ninja, for
-example on a file:
+To audit a file without Binary Ninja, call `ndr_union_discriminant.core`
+directly:
 
 ```python
 import json
@@ -128,11 +129,11 @@ print(json.dumps(export_json(audit, "rpcss.dll"), indent=2))
   offset after the discriminant) is 1, 2, 4 or 8 and at least the discriminant
   size, the values MIDL emits; other byte runs that start with the opcode are
   not unions.
-- It reports a precondition, not a confirmed bug: whether a flagged union is
-  actually reachable with an attacker-chosen discriminant depends on the
-  server's registration, security callback and access checks, which are outside
-  a byte-level format-string scan.
-- The scan locates unions by their opcode in the data sections and validates
+- A flagged union is a place to look. Whether it is reachable with an
+  attacker-chosen discriminant, and so an actual bug, depends on the server's
+  registration, security callback and access checks and on the surrounding
+  marshalling; a byte-level format-string scan models none of these.
+- The auditor locates unions by their opcode in the data sections and validates
   each candidate structurally; it does not follow the
   `RPC_SERVER_INTERFACE` to `MIDL_STUB_DESC` chain, so it does not attribute a
   union to a specific interface or procedure. It reports the section and address
