@@ -1,4 +1,4 @@
-"""Keep the fake Binary Ninja API honest: compare it, and the plugin's calls, with the real Python API sources.
+"""Check the fake Binary Ninja API against the real Python API sources, and the plugin's calls against both.
 
 The real sources are only parsed (``ast``), never imported, so no Binary Ninja
 core or license is needed.  The module is skipped when no installation is

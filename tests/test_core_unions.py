@@ -227,7 +227,7 @@ def test_empty_audit_reports_nothing():
 
 
 def test_findings_cap_keeps_the_most_severe_not_the_first_decoded():
-    # A low-severity union at a LOWER address, then a high-severity one at a HIGHER address.
+    # A low-severity union at a lower address, then a high-severity one at a higher address.
     fs = FormatString()
     pd = fs.pointer_descriptor(FC_UP)
     fs.non_encapsulated_union(FC_LONG, [pointer(pd)], default=empty())                      # review (30)
@@ -235,12 +235,12 @@ def test_findings_cap_keeps_the_most_severe_not_the_first_decoded():
     space = AddressSpace([Region(0x1000, fs.finish(), ".rdata")])
     audit = scan_space(space, AuditOptions(max_findings=1))
     assert audit.unions_decoded == 2 and audit.findings_capped and len(audit.findings) == 1
-    # The cap must keep the score-100 union decoded LATER, not the score-30 one decoded first.
+    # The cap must keep the score-100 union decoded later, not the score-30 one decoded first.
     assert audit.findings[0].verdict == "type-confusion-precondition"
 
 
 def test_candidate_cap_examines_in_address_order_not_by_opcode_class():
-    # A real non-encapsulated (0x2b) union at a LOW address, then 0x2a filler at HIGHER addresses.
+    # A real non-encapsulated (0x2b) union at a low address, then 0x2a filler at higher addresses.
     fs = FormatString()
     pd = fs.pointer_descriptor(FC_UP)
     fs.non_encapsulated_union(FC_LONG, [simple(FC_LONG), pointer(pd)], default=no_default())
@@ -460,7 +460,7 @@ def test_form_tie_keeps_the_four_byte_form_first():
 
 
 def test_form_tie_still_marks_a_union_of_a_losing_form_off_form():
-    # Votes {4: 2, 6: 2, 16: 1}: 4 and 6 tie, but the 16-byte form clearly lost.
+    # Votes {4: 2, 6: 2, 16: 1}: 4 and 6 tie, but the 16-byte form lost.
     fs = FormatString()
     pd = fs.pointer_descriptor(FC_UP)
     tied = [fs.non_encapsulated_union(FC_LONG, [pointer(pd), simple(FC_LONG)], default=no_default(), corr_size=size)

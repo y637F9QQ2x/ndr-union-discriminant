@@ -1,10 +1,10 @@
 """Find every NDR union in a PE's type format strings and judge its discriminant safety.
 
-This is the plugin's named research artifact: a byte-level NDR union arm and
-discriminant integrity verdict.  For each ``FC_ENCAPSULATED_UNION`` and
+This module computes a byte-level NDR union arm and discriminant integrity
+verdict.  For each ``FC_ENCAPSULATED_UNION`` and
 ``FC_NON_ENCAPSULATED_UNION`` the scanner decodes the switch type, every arm
 (case value and arm type) and the trailing default arm, then flags the three
-union type-confusion preconditions the Akamai union bug class rests on:
+preconditions of union type confusion:
 
 * a missing default arm (a mismatched discriminant then raises an exception, a
   denial-of-service and an availability signal; an empty default silently
@@ -18,7 +18,7 @@ union type-confusion preconditions the Akamai union bug class rests on:
 The core is self-contained: it parses a PE's bytes (or works over an
 :class:`~.pe.AddressSpace` a Binary Ninja view supplies), scans only the data
 sections by default, caps the candidates it examines and the findings it keeps,
-and reports honest "at least N" counts when a cap is reached.  It raises only
+and reports "at least N" counts when a cap is reached.  It raises only
 :class:`ParseError` for malformed input.
 """
 
@@ -122,7 +122,7 @@ class UnionFinding:
 
 @dataclass
 class Audit:
-    """The result of one scan: the findings and honest bookkeeping about caps."""
+    """The result of one scan: the findings and which caps were reached."""
 
     findings: List[UnionFinding] = field(default_factory=list)
     scanned_bytes: int = 0
@@ -558,6 +558,6 @@ def audit_image(image: PEImage, options: AuditOptions = AuditOptions(), *,
 def audit_pe(data: bytes, options: AuditOptions = AuditOptions(), *,
              progress: Optional[Callable[[str], None]] = None,
              should_cancel: Optional[Callable[[], bool]] = None) -> Audit:
-    """Parse ``data`` as a PE image and audit its unions (the orchestrator ``raw_bytes`` entry point)."""
+    """Parse ``data`` as a PE image and audit its unions (the entry point for a caller that holds the file's bytes)."""
     image = load_pe(data)
     return audit_image(image, options, progress=progress, should_cancel=should_cancel)
